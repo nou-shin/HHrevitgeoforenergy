@@ -1,0 +1,260 @@
+import Rhino.Geometry as rg
+import math
+
+# Inputs:
+# floor_solids - list of closed Brep zone solids
+# Output:
+# a - list of Breps with all shared faces split to match
+
+tolerance = 0.001
+plane_tol = 0.01  # how close two faces need to be to be coplanar
+
+
+def get_face_plane(brep_face, tol=0.001):
+    """Get the plane of a face if it is planar, else None"""
+    ok, plane = brep_face.TryGetPlane(tol)
+    return plane if ok else None
+
+
+def faces_are_coplanar(plane_a, plane_b, tol):
+    """
+    Two faces are coplanar if their normals are parallel
+    and the distance between their planes is within tol
+    """
+    dot = abs(plane_a.Normal.X * plane_b.Normal.X +
+              plane_a.Normal.Y * plane_b.Normal.Y +
+              plane_a.Normal.Z * plane_b.Normal.Z)
+    if dot < 0.99:
+        return False
+    dist = abs(plane_a.DistanceTo(plane_b.Origin))
+    return dist < tol
+
+
+def get_face_outline(brep_face, tol):
+    """Get the outer boundary curve of a face"""
+    face_brep = brep_face.DuplicateFace(False)
+    edges = face_brep.DuplicateEdgeCurves()
+    joined = rg.Curve.JoinCurves(edges, tol)
+    if not joined:
+        return None
+    # Return largest closed curve
+    closed = [c for c in joined if c.IsClosed]
+    if not closed:
+        return None
+    return max(closed,
+               key=lambda c: rg.AreaMassProperties.Compute(c).Area
+               if rg.AreaMassProperties.Compute(c) else 0)
+
+
+def project_curve_to_plane(curve, plane):
+    """Project a curve onto a plane"""
+    xform = rg.Transform.PlanarProjection(plane)
+    crv = curve.Duplicate()
+    crv.Transform(xform)
+    return crv
+
+
+def curves_have_overlap(curve_a, curve_b, tol):
+    """Quick check if two curves have any area overlap"""
+    overlap = rg.Curve.CreateBooleanIntersection(
+        curve_a, curve_b, tol)
+    return overlap is not None and len(overlap) > 0
+
+
+def get_all_split_curves(curve_a, curve_b, tol):
+    """
+    Get all region boundaries needed to split both faces:
+    the overlap region boundary plus any non-overlapping
+    portions. Returns flat list of splitting curves.
+    """
+    split_crvs = []
+
+    overlap = rg.Curve.CreateBooleanIntersection(
+        curve_a, curve_b, tol)
+    if overlap:
+        split_crvs.extend(list(overlap))
+
+    a_only = rg.Curve.CreateBooleanDifference(
+        curve_a, curve_b, tol)
+    if a_only:
+        split_crvs.extend(list(a_only))
+
+    b_only = rg.Curve.CreateBooleanDifference(
+        curve_b, curve_a, tol)
+    if b_only:
+        split_crvs.extend(list(b_only))
+
+    return split_crvs
+
+
+def split_face_with_curves(brep, face_idx, split_curves,
+                            plane, tol):
+    """
+    Split a single face of a brep using a list of curves
+    projected onto the face's plane.
+    Returns list of replacement face breps.
+    """
+    face_brep = brep.Faces[face_idx].DuplicateFace(False)
+
+    cutters = []
+    for crv in split_curves:
+        proj = project_curve_to_plane(crv, plane)
+        if proj is None:
+            continue
+        # Extrude along plane normal to make a cutting surface
+        extrusion = rg.Surface.CreateExtrusion(
+            proj, plane.Normal * 2.0)
+        if extrusion:
+            cutter = extrusion.ToBrep()
+            if cutter:
+                cutters.append(cutter)
+
+    if not cutters:
+        return [face_brep]
+
+    result = face_brep
+    for cutter in cutters:
+        try:
+            _ = result.Faces
+            # result is still a single Brep
+            splits = result.Split(cutter, tol)
+            if splits and len(splits) > 1:
+                result = splits
+        except AttributeError:
+            # result is already a list, split each piece
+            new_result = []
+            for piece in result:
+                splits = piece.Split(cutter, tol)
+                if splits and len(splits) > 1:
+                    new_result.extend(list(splits))
+                else:
+                    new_result.append(piece)
+            result = new_result
+
+    try:
+        _ = result.Faces
+        return [result]
+    except AttributeError:
+        return list(result)
+
+
+def rebuild_brep_replacing_face(brep, face_idx,
+                                  replacement_faces, tol):
+    """
+    Rebuild a brep by replacing one face with multiple
+    replacement faces.
+    """
+    keeper_faces = []
+    for i, face in enumerate(brep.Faces):
+        if i == face_idx:
+            continue
+        keeper_faces.append(face.DuplicateFace(False))
+
+    all_faces = keeper_faces + replacement_faces
+    joined = rg.Brep.JoinBreps(all_faces, tol)
+    if joined and len(joined) > 0:
+        return joined[0]
+    return brep
+
+
+def get_all_faces_with_planes(brep, tol):
+    """
+    Return list of dicts for all planar faces with their
+    plane, outline, and index.
+    """
+    results = []
+    for fi in range(brep.Faces.Count):
+        face = brep.Faces[fi]
+        plane = get_face_plane(face, tol)
+        if plane is None:
+            continue
+        outline = get_face_outline(face, tol)
+        if outline is None:
+            continue
+        results.append({
+            'idx': fi,
+            'plane': plane,
+            'outline': outline
+        })
+    return results
+
+
+# ── Main: compare every face of every brep against every ──────────
+# face of every other brep, split where coplanar faces overlap ────
+
+working = list(floor_solids)
+n = len(working)
+
+print("Processing {} breps".format(n))
+
+# We need to process pairs iteratively because splitting
+# one brep changes its face indices — process all pairs
+# for brep i before moving to brep i+1
+
+for i in range(n):
+    print("\nBrep {}:".format(i))
+
+    for j in range(n):
+        if i == j:
+            continue
+
+        faces_i = get_all_faces_with_planes(working[i], tolerance)
+        faces_j = get_all_faces_with_planes(working[j], tolerance)
+
+        for fi_data in faces_i:
+            plane_i = fi_data['plane']
+            outline_i = fi_data['outline']
+            idx_i = fi_data['idx']
+
+            for fj_data in faces_j:
+                plane_j = fj_data['plane']
+                outline_j = fj_data['outline']
+
+                # Check coplanarity
+                if not faces_are_coplanar(
+                        plane_i, plane_j, plane_tol):
+                    continue
+
+                # Project both outlines to the same plane
+                # and check for overlap
+                proj_i = project_curve_to_plane(
+                    outline_i, plane_i)
+                proj_j = project_curve_to_plane(
+                    outline_j, plane_i)
+
+                if not curves_have_overlap(
+                        proj_i, proj_j, tolerance):
+                    continue
+
+                # Get all split curves from the union of
+                # both face boundaries
+                split_crvs = get_all_split_curves(
+                    proj_i, proj_j, tolerance)
+
+                if not split_crvs:
+                    continue
+
+                # Split face idx_i of brep i
+                new_faces = split_face_with_curves(
+                    working[i], idx_i,
+                    split_crvs, plane_i, tolerance)
+
+                if len(new_faces) > 1:
+                    working[i] = rebuild_brep_replacing_face(
+                        working[i], idx_i,
+                        new_faces, tolerance)
+                    print("  Face {} of brep {} split "
+                          "into {} faces "
+                          "(matched brep {} face {})".format(
+                              idx_i, i, len(new_faces),
+                              j, fj_data['idx']))
+                    # Break out of inner loops since face
+                    # indices have changed — outer loop will
+                    # re-fetch faces_i on next j iteration
+                    break
+
+            else:
+                continue
+            break
+
+a = working
