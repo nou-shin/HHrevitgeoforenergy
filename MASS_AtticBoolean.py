@@ -4,14 +4,21 @@ MASS_AtticBoolean (EZ_AtticUnion)
 ---------------------------------
 Per-zone boolean union of zone + attic solids. One solid out per zone in.
 
-Rhino 8 Grasshopper Python 3 component.
+Rhino 8 Grasshopper Python 3 component. The same script drives two components:
+
+    MASS_AtticBoolean   Z + R wired, single = True (default)
+    MASS_AtticBoolean2  R only, single = False. Plain per-branch union of one
+                        tree; every resulting solid is kept (was WNDW_Clean).
 
 COMPONENT SETUP
-    Input   Z     Brep   Access = TREE    zone solids, one branch per zone
-    Input   R     Brep   Access = TREE    attic solids, same paths as Z
-    Input   run   bool   Access = ITEM
+    Input   Z       Brep   Access = TREE    zone solids, one branch per zone (optional)
+    Input   R       Brep   Access = TREE    attic solids, same paths as Z
+    Input   single  bool   Access = ITEM    consolidate to one solid per path (optional,
+                                            default True)
+    Input   run     bool   Access = ITEM
 
-    Output  A     one unioned solid per path (null if the branch produced none)
+    Output  A     unioned solids per path. With single, exactly one per path
+                  (null if the branch produced none)
     Output  D     discarded geometry - fragments and unmergeable leftovers
     Output  L     per-branch log
 
@@ -28,7 +35,7 @@ APPROACH
     6. CONSOLIDATION: if a branch still holds more than one solid, one final union
        attempt across all of them. If that fails, the solid with the greatest
        bounding-box overlap against the ZONE input wins and the rest go to D.
-       A always carries exactly one item per path.
+       A always carries exactly one item per path. Skipped when single is False.
 
 WHY THE ZONE INPUT MATTERS
     Clustering is by bounding-box overlap, so an attic piece whose box touches
@@ -386,7 +393,8 @@ def consolidate(solids, zone_box, tol, log):
 # per-branch driver
 # --------------------------------------------------------------------------
 
-def process_branch(zone_items, attic_items, tol):
+def process_branch(zone_items, attic_items, tol, single):
+    """Returns (solids, discards, log). With single, solids holds at most one."""
     log = []
     discards = []
 
@@ -406,13 +414,13 @@ def process_branch(zone_items, attic_items, tol):
 
     zone_box = union_boxes(
         [clean[i].GetBoundingBox(True) for i in range(len(clean)) if is_zone[i]])
-    if n_zone == 0:
+    if n_zone == 0 and single:
         log.append("no zone geometry on this path")
 
     if not clean:
-        return None, [], ["empty branch"]
+        return [], [], ["empty branch"]
     if len(clean) == 1:
-        return clean[0], [], ["single solid, passed through"]
+        return clean, [], ["single solid, passed through"]
 
     log.append("%d zone + %d attic piece(s) in" % (n_zone, len(clean) - n_zone))
 
@@ -443,7 +451,7 @@ def process_branch(zone_items, attic_items, tol):
     vols = [vols[i] for i in keep]
 
     if len(breps) == 1:
-        return breps[0], discards, log + ["single solid after filtering"]
+        return breps, discards, log + ["single solid after filtering"]
 
     boxes = [b.GetBoundingBox(True) for b in breps]
     clusters = cluster_by_bbox(boxes, tol * BBOX_PAD_FACTOR)
@@ -461,14 +469,25 @@ def process_branch(zone_items, attic_items, tol):
                                     [boxes[i] for i in c],
                                     tol, log))
 
+    if not single:
+        log.append("%d solid(s) out" % len(solids))
+        return solids, discards, log
+
     chosen, leftovers = consolidate(solids, zone_box, tol, log)
     discards.extend(leftovers)
-    return chosen, discards, log
+    return [chosen], discards, log
 
 
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
+
+def opt(name, default):
+    """Value of an optional component input, or default when the input is
+    missing or not connected."""
+    v = globals().get(name, None)
+    return default if v is None else v
+
 
 A = DataTree[object]()
 D = DataTree[object]()
@@ -499,29 +518,38 @@ def path_sort_key(path_str):
 
 if run:
     _tol = document_tolerance()
+    _single = bool(opt('single', True))
 
-    zone_map = tree_branches(Z)
-    attic_map = tree_branches(R)
+    zone_map = tree_branches(opt('Z', None))
+    attic_map = tree_branches(opt('R', None))
 
-    # Every path in either tree gets processed and gets exactly one item in A.
+    # Every path in either tree gets processed. With single, each gets exactly
+    # one item in A.
     keys = sorted(set(zone_map) | set(attic_map), key=path_sort_key)
 
+    n_out = 0
     n_null = 0
     for k in keys:
         path = (zone_map.get(k) or attic_map.get(k))[0]
         zone_items = zone_map.get(k, (None, []))[1]
         attic_items = attic_map.get(k, (None, []))[1]
 
-        solid, discards, notes = process_branch(zone_items, attic_items, _tol)
+        solids, discards, notes = process_branch(
+            zone_items, attic_items, _tol, _single)
 
-        # A null keeps A's structure aligned with the input paths.
-        A.Add(solid, path)
-        if solid is None:
-            n_null += 1
+        # In single mode a null keeps A's structure aligned with the input paths.
+        if _single and not solids:
+            solids = [None]
+        for s in solids:
+            A.Add(s, path)
+            if s is None:
+                n_null += 1
+            else:
+                n_out += 1
         for d in discards:
             D.Add(d, path)
         for n in notes:
             L.Add(n, path)
 
     print("Branches: %d, solids out: %d, empty: %d"
-          % (len(keys), len(keys) - n_null, n_null))
+          % (len(keys), n_out, n_null))
