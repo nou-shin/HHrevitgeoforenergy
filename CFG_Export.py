@@ -90,10 +90,11 @@ def is_planar_face(brep_face, tol=0.01):
     return brep_face.IsPlanar(tol)
 
 
-def face_vertices(brep_face):
+def face_vertices(brep_face, loop=None):
     """
-    Return [[x,y,z], ...] for the outer loop of a single BrepFace.
-    Walks the outer loop's trims and takes each trim's start point,
+    Return [[x,y,z], ...] for one loop of a single BrepFace - the outer
+    loop unless another is given.
+    Walks the loop's trims and takes each trim's start point,
     evaluated directly on the face - this doesn't require the face
     to be planar, it just returns one point per boundary edge. For
     a typical 4-sided curved patch (a loft/sweep boundary) that
@@ -103,7 +104,7 @@ def face_vertices(brep_face):
     """
     pts = []
     prev = None
-    for trim in brep_face.OuterLoop.Trims:
+    for trim in (loop or brep_face.OuterLoop).Trims:
         uv = trim.PointAtStart
         pt = brep_face.PointAt(uv.X, uv.Y)
         if prev is not None and pt.DistanceTo(prev) <= TOL:
@@ -175,10 +176,20 @@ def brep_to_face_dicts(brep, base_id):
 
         verts = face_vertices(bf)
         if verts:
-            face_dicts.append({
+            face_dict = {
                 "identifier": sanitize_id("{}_Face_{}".format(base_id, fi)),
                 "vertices": verts
-            })
+            }
+            # Inner loops: the floor/roof of a plate around a courtyard, or
+            # a face MASS_SolidIntersect split around a neighbour's footprint.
+            # Dropping them would make this face cover the hole as well,
+            # overlapping whatever face fills it. create_rooms splits holed
+            # faces into simple polygons on import.
+            holes = [h for h in (face_vertices(bf, lp) for lp in bf.Loops
+                                 if lp.LoopType == rg.BrepLoopType.Inner) if h]
+            if holes:
+                face_dict["holes"] = holes
+            face_dicts.append(face_dict)
 
     if skipped:
         print("  {} curved faces skipped in {}".format(skipped, base_id))

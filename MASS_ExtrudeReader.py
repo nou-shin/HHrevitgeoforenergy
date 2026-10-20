@@ -1,8 +1,10 @@
 #! python3
 import json
 import os
+import Rhino
 import Rhino.Geometry as rg
 import Grasshopper as gh
+from System.Collections.Generic import List
 
 # Inputs:
 # doc             - Revit document
@@ -19,12 +21,20 @@ import Grasshopper as gh
 # e - DataTree of roof-constraint flags (bool, matching structure)
 # f - DataTree of attic-mode flags (int: 1 = Attached to zone below,
 #     0 = Detached / own zone)
+# g - DataTree of planar region Breps: the footprint WITH its holes (a floor
+#     plate around a courtyard). Extrude this instead of the curve in 'd' so
+#     the mass gets its courtyard walls; 'd' is the outer boundary only and is
+#     kept for anything that just needs the outline.
+# h - DataTree of to-roof flags (bool). True = the zone has no level top
+#     constraint: route it to the roof-search extrusion (extrude straight up
+#     to the roof geometry above its footprint). Its 'a' vector is zero and
+#     its 'e' flag is False, so it must NOT go through the plain Extrude.
 #
 # NOTE ON FILE HANDLES AND EXCEPTION NAMES
-#   'e' and 'f' are OUTPUT variables. Never open a file as 'f' or catch an
-#   exception as 'e' in this script - it would overwrite (and in Python 3,
-#   delete) the output. File handles are 'fh' and caught exceptions are
-#   named for what they are.
+#   'a'-'h' are OUTPUT variables. Never open a file as 'f', catch an
+#   exception as 'e', or name a height 'h' in this script - it would
+#   overwrite (and in Python 3, delete) the output. File handles are 'fh',
+#   caught exceptions are named for what they are, heights are 'height'.
 
 try:
     fallback_folder
@@ -99,12 +109,40 @@ def rebuild_curve(pts, zone_index):
     return None
 
 
+def rebuild_region(outer, hole_pts_list, zone_index):
+    """Planar Brep of the outer curve minus its holes, or None. Falls back
+    to the outer boundary alone (with a warning) if the holes won't trim."""
+    if outer is None or not outer.IsClosed:
+        return None
+    tol = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
+    holes = [hc for hc in (rebuild_curve(pts, zone_index)
+                           for pts in hole_pts_list or []) if hc is not None]
+    loops = List[rg.Curve]()
+    loops.Add(outer)
+    for hc in holes:
+        loops.Add(hc)
+    try:
+        breps = rg.Brep.CreatePlanarBreps(loops, tol)
+    except Exception as region_err:
+        print("Region rebuild error zone {}: {}".format(zone_index, region_err))
+        breps = None
+    if breps and len(breps) == 1:
+        return breps[0]
+    if holes:
+        print("  zone {}: holes did not trim the footprint - extruding "
+              "the outer boundary only".format(zone_index))
+    solo = rg.Brep.CreatePlanarBreps(outer, tol)
+    return solo[0] if solo else None
+
+
 a = gh.DataTree[object]()
 b = gh.DataTree[object]()
 c = gh.DataTree[object]()
 d = gh.DataTree[object]()
 e = gh.DataTree[object]()
 f = gh.DataTree[object]()
+g = gh.DataTree[object]()
+h = gh.DataTree[object]()
 
 save_dir, doc_name, path_error = resolve_project_folder(doc, fallback_folder)
 if path_error:
@@ -126,6 +164,9 @@ else:
             curves_data = data.get('curves', [])
             roof_flags = data.get('roof_flags', [])
             conditioned_flags = data.get('conditioned_flags', [])
+            # Both absent from saves made before holes / To Roof existed.
+            holes_data = data.get('holes', [])
+            to_roof_flags = data.get('to_roof_flags', [])
 
             vec_tree = gh.DataTree[object]()
             name_tree = gh.DataTree[object]()
@@ -133,14 +174,16 @@ else:
             curve_tree = gh.DataTree[object]()
             roof_tree = gh.DataTree[object]()
             cond_tree = gh.DataTree[object]()
+            region_tree = gh.DataTree[object]()
+            to_roof_tree = gh.DataTree[object]()
 
             n_curve_fail = 0
 
-            for i, (h, name, level, path_str) in enumerate(
+            for i, (height, name, level, path_str) in enumerate(
                     zip(heights, names, levels, paths)):
                 path = parse_path(path_str, i)
 
-                vec_tree.Add(rg.Vector3d(0, 0, h), path)
+                vec_tree.Add(rg.Vector3d(0, 0, height), path)
                 name_tree.Add(name, path)
                 level_tree.Add(level, path)
                 roof_tree.Add(
@@ -159,15 +202,30 @@ else:
                     n_curve_fail += 1
                 curve_tree.Add(crv, path)
 
-            a, b, c, d, e, f = (vec_tree, name_tree, level_tree,
-                                curve_tree, roof_tree, cond_tree)
+                # Same rule: a null region keeps g in step with the rest.
+                region_tree.Add(rebuild_region(
+                    crv, holes_data[i] if i < len(holes_data) else None, i),
+                    path)
+                to_roof_tree.Add(
+                    bool(to_roof_flags[i] if i < len(to_roof_flags)
+                         else False), path)
+
+            a, b, c, d, e, f, g, h = (vec_tree, name_tree, level_tree,
+                                      curve_tree, roof_tree, cond_tree,
+                                      region_tree, to_roof_tree)
 
             print("Loaded {} zone constraints".format(len(heights)))
             if n_curve_fail:
                 print("  {} zone(s) have no usable curve "
                       "(null placeholders added)".format(n_curve_fail))
-            for name, lev, h in zip(names, levels, heights):
-                print("  '{}' on '{}': {:.2f}{}".format(name, lev, h, UNITLABEL))
+            for i, (name, lev, height) in enumerate(zip(names, levels, heights)):
+                n_holes = len(holes_data[i]) if i < len(holes_data) else 0
+                to_roof = bool(to_roof_flags[i]) if i < len(to_roof_flags) else False
+                print("  '{}' on '{}': {}{}".format(
+                    name, lev,
+                    "to roof" if to_roof
+                    else "{:.2f}{}".format(height, UNITLABEL),
+                    ", {} hole(s)".format(n_holes) if n_holes else ""))
 
         except Exception as read_err:
             print("Error reading constraints: {}".format(read_err))

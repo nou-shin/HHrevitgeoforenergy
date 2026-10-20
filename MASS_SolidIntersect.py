@@ -44,9 +44,45 @@ def get_face_outline(brep_face, tol):
     return max(closed, key=curve_area)
 
 
+def get_face_holes(brep_face):
+    """Inner loop curves of a face - the courtyard of a holed floor plate."""
+    holes = []
+    for loop in brep_face.Loops:
+        if loop.LoopType == rg.BrepLoopType.Inner:
+            crv = loop.To3dCurve()
+            if crv is not None and crv.IsClosed:
+                holes.append(crv)
+    return holes
+
+
 def curve_area(crv):
     amp = rg.AreaMassProperties.Compute(crv)
     return amp.Area if amp else 0.0
+
+
+def overlap_outside_holes(overlap_crvs, hole_crvs, plane, tol):
+    """
+    The parts of an outline overlap that are not inside any hole. Outlines
+    are outer loops only, so a face sitting in another face's courtyard
+    looks like it overlaps it; once the holes are taken away nothing is
+    left, and the pair must not be split against each other.
+    """
+    remaining = list(overlap_crvs)
+    for hole in hole_crvs:
+        nxt = []
+        for crv in remaining:
+            diff = rg.Curve.CreateBooleanDifference(crv, hole, tol)
+            if diff:
+                nxt.extend(diff)
+                continue
+            # An empty result means either "nothing left" or "failed" -
+            # only drop the curve if it really sits within the hole.
+            pts = [crv.PointAt(t) for t in crv.DivideByCount(16, True) or []]
+            if any(hole.Contains(p, plane, tol) == rg.PointContainment.Outside
+                   for p in pts):
+                nxt.append(crv)
+        remaining = nxt
+    return [c for c in remaining if curve_area(c) > tol * tol]
 
 
 def project_curve_to_plane(curve, plane):
@@ -154,7 +190,8 @@ def get_all_faces_with_planes(brep, tol):
         results.append({
             'idx': fi,
             'plane': plane,
-            'outline': outline
+            'outline': outline,
+            'holes': get_face_holes(face)
         })
     return results
 
@@ -201,6 +238,16 @@ for i in range(n):
                     outline_i, plane_i)
                 proj_j = project_curve_to_plane(
                     outline_j, plane_i)
+
+                # A face inside the other's hole only overlaps its outline
+                holes = [project_curve_to_plane(h, plane_i)
+                         for h in fi_data['holes'] + fj_data['holes']]
+                if holes:
+                    overlap = rg.Curve.CreateBooleanIntersection(
+                        proj_i, proj_j, tolerance)
+                    if not overlap or not overlap_outside_holes(
+                            overlap, holes, plane_i, tolerance):
+                        continue
 
                 # Get all split curves from the union of
                 # both face boundaries (empty if they don't overlap)

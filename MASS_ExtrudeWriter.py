@@ -57,6 +57,15 @@ MIN_ARC_SEG = 2
 # Default text in the "Custom" height boxes when nothing was saved.
 DEFAULT_CUSTOM_HEIGHT = "3.0"
 
+# Top-constraint choice for a zone that sits entirely under roof geometry:
+# no level to extrude to first, the mass goes straight up to the roof above
+# its footprint. Saved with height 0 and a to_roof flag; MASS_ExtrudeReader
+# passes the flag on (output h) so Grasshopper can route the zone to the
+# roof-search extrusion instead of the plain level extrusion. Extruding such
+# a zone to a level first overshoots the roof wherever the roof is lower than
+# that level, leaving only slivers below it to attach upward.
+TO_ROOF = "To Roof"
+
 
 def resolve_project_folder(doc, fallback_folder):
     """
@@ -189,6 +198,38 @@ def point_in_curve(pt, crv, tol=0.01):
     return result == rg.PointContainment.Inside
 
 
+def point_in_region(pt, outer, holes):
+    """Inside the outer boundary and not in any of its holes - a text note in
+    a courtyard belongs to the zone drawn there, not the plate around it."""
+    return point_in_curve(pt, outer) and not any(
+        point_in_curve(pt, hc) for hc in holes)
+
+
+def curve_area(crv):
+    amp = rg.AreaMassProperties.Compute(crv) if crv.IsClosed else None
+    return amp.Area if amp else 0.0
+
+
+def split_loops(loop_crvs):
+    """(outer, holes, islands) from one filled region's boundary loops.
+
+    Revit returns a region's loops in no guaranteed order, so the largest is
+    taken as the outer boundary. A loop inside it is a hole - unless it sits
+    inside one of those holes, i.e. an island drawn in the courtyard. Islands
+    and loops entirely outside the outer one are separate pieces of the same
+    region, which one zone mass can't represent."""
+    ordered = sorted(loop_crvs, key=curve_area, reverse=True)
+    outer, holes, islands = ordered[0], [], []
+    for lc in ordered[1:]:
+        p = lc.PointAtStart
+        if point_in_curve(p, outer) and not any(
+                point_in_curve(p, hc) for hc in holes):
+            holes.append(lc)
+        else:
+            islands.append(lc)
+    return outer, holes, islands
+
+
 def curve_to_points(crv):
     """Polyline vertices as a serializable list, closing point included."""
     segs = crv.DuplicateSegments()
@@ -253,20 +294,27 @@ def collect_zones(views):
         region_curves = []
         for fr in FilteredElementCollector(doc, view.Id).OfClass(FilledRegion):
             try:
-                loops = list(fr.GetBoundaries())
-                if not loops:
+                # Every loop, not just the first: a floor plate drawn around
+                # a courtyard is one region with an inner loop, and dropping
+                # it extrudes a solid block straight through the courtyard.
+                loop_crvs = []
+                for loop in fr.GetBoundaries():
+                    loop_rhino = [rh for rh in (revit_curve_to_rhino(seg, level_z)
+                                                for seg in loop) if rh]
+                    joined = rg.Curve.JoinCurves(loop_rhino, 0.01) if loop_rhino else None
+                    if joined:
+                        loop_crvs.append(joined[0])
+                if not loop_crvs:
                     continue
-                loop_rhino = [rh for rh in (revit_curve_to_rhino(seg, level_z)
-                                            for seg in loops[0]) if rh]
-                if not loop_rhino:
-                    continue
-                joined = rg.Curve.JoinCurves(loop_rhino, 0.01)
-                if not joined:
-                    continue
-                boundary_crv = joined[0]
+                boundary_crv, holes, islands = split_loops(loop_crvs)
+                if islands:
+                    print("WARNING: a filled region on '{}' has {} separate "
+                          "piece(s) besides its main outline - only the main "
+                          "outline is extruded. Draw each piece as its own "
+                          "filled region.".format(level_name, len(islands)))
                 amp = rg.AreaMassProperties.Compute(boundary_crv)
                 centroid = amp.Centroid if amp else boundary_crv.PointAtStart
-                region_curves.append((boundary_crv, centroid))
+                region_curves.append((boundary_crv, holes, centroid))
             except Exception as err:
                 print("Region error: {}".format(err))
 
@@ -279,9 +327,9 @@ def collect_zones(views):
             except Exception:
                 pass
 
-        for zone_idx, (crv, centroid) in enumerate(region_curves):
+        for zone_idx, (crv, holes, centroid) in enumerate(region_curves):
             inside = [(centroid.DistanceTo(pt), text)
-                      for text, pt in text_items if point_in_curve(pt, crv)]
+                      for text, pt in text_items if point_in_region(pt, crv, holes)]
             if inside:
                 zone_name = min(inside, key=lambda x: x[0])[1]
             elif text_items:
@@ -296,6 +344,7 @@ def collect_zones(views):
                 'path': str(gh.Kernel.Data.GH_Path(view_idx, zone_idx)),
                 'index': zone_idx,
                 'curve': crv,
+                'holes': holes,
                 # Key used for this zone's saved dialog settings.
                 'key': "{}_{}".format(zone_name, zone_idx),
             })
@@ -329,7 +378,7 @@ def run_ui(zones_by_level, active_level_names, level_names,
     """Constraints dialog. Returns the data dict to save, or None if
     cancelled."""
     results = {'data': None}
-    constraint_options = level_names + ["Custom"]
+    constraint_options = level_names + [TO_ROOF, "Custom"]
     zone_options = ["Use Level"] + constraint_options
 
     prev_level_constraints = prev.get('level_constraints', {})
@@ -377,7 +426,7 @@ def run_ui(zones_by_level, active_level_names, level_names,
     ]
     ROW_H = 30
     H_HEADER = 40
-    H_LEGEND = 70
+    H_LEGEND = 86
     H_COLHDR = 26
     ANCHOR_TLR = (WinForms.AnchorStyles.Top |
                   WinForms.AnchorStyles.Left |
@@ -518,9 +567,11 @@ def run_ui(zones_by_level, active_level_names, level_names,
         "automatically.\n"
         "Zones follow their level via \"Use Level\" unless "
         "you override a single zone (dashed box below).\n"
+        "{1}:  for a zone entirely under roof - it extrudes straight "
+        "up to the roof above its footprint, with no level in between.\n"
         "Roof:  check to add an attic on a zone, then pick "
         "Attached (attic joins the zone below) or Detached "
-        "(attic becomes its own zone).".format(UNITLABEL))
+        "(attic becomes its own zone).".format(UNITLABEL, TO_ROOF))
     top_panel.Controls.Add(legend)
 
     colhdr = WinForms.Panel()
@@ -635,7 +686,7 @@ def run_ui(zones_by_level, active_level_names, level_names,
                            key=lambda n: level_elevations[n])
             lev_default = above[0] if above else "Custom"
         lev_combo = make_combo(constraint_options, lev_default)
-        apply_combo_accent(lev_combo, ["Custom"])
+        apply_combo_accent(lev_combo, [TO_ROOF, "Custom"])
         lev_row.Controls.Add(lev_combo, 2, 0)
 
         lev_entry = make_custom_entry(
@@ -660,11 +711,12 @@ def run_ui(zones_by_level, active_level_names, level_names,
             saved_ov = prev_zone_overrides.get(zone_key, "Use Level")
             zone_combo = make_combo(
                 zone_options, saved_ov if saved_ov in zone_options else "Use Level")
-            apply_combo_accent(zone_combo, ["Use Level", "Custom"])
+            apply_combo_accent(zone_combo, ["Use Level", TO_ROOF, "Custom"])
             tip.SetToolTip(
                 zone_combo,
                 "Use Level: inherit this level's top constraint.\n"
-                "Custom: type an exact height for this zone only.")
+                "{}: extrude straight up to the roof above this zone.\n"
+                "Custom: type an exact height for this zone only.".format(TO_ROOF))
             z_row.Controls.Add(zone_combo, 2, 0)
 
             zone_entry = make_custom_entry(
@@ -688,19 +740,29 @@ def run_ui(zones_by_level, active_level_names, level_names,
                 ATTIC_MODE_LABELS.get(
                     str(prev_zone_conditioned.get(zone_key, "Attached")).strip().lower(),
                     "Attached"))
-            cond_combo.Enabled = roof_check.Checked
             tip.SetToolTip(
                 cond_combo,
                 "Attached: attic joins the zone below as one zone.\n"
                 "Detached: attic becomes its own separate zone.")
             z_row.Controls.Add(cond_combo, 5, 0)
 
-            def make_roof_handler(rc, cc):
-                def handler(sender, args):
-                    cc.Enabled = rc.Checked
-                return handler
+            def make_roof_sync(zc, lc, rc, cc):
+                # A To Roof zone already reaches the roof, so it can't take
+                # an attic. Its effective constraint can come from the level
+                # row, so this re-runs when either combo changes.
+                def sync(sender, args):
+                    eff = lc.SelectedItem if zc.SelectedItem == "Use Level" \
+                        else zc.SelectedItem
+                    to_roof = (eff == TO_ROOF)
+                    rc.Enabled = not to_roof
+                    cc.Enabled = rc.Checked and not to_roof
+                return sync
 
-            roof_check.CheckedChanged += make_roof_handler(roof_check, cond_combo)
+            roof_sync = make_roof_sync(zone_combo, lev_combo, roof_check, cond_combo)
+            roof_check.CheckedChanged += roof_sync
+            zone_combo.SelectedIndexChanged += roof_sync
+            lev_combo.SelectedIndexChanged += roof_sync
+            roof_sync(None, None)
 
             zone_controls.append(
                 (zone, zone_combo, zone_entry, roof_check, cond_combo))
@@ -726,6 +788,9 @@ def run_ui(zones_by_level, active_level_names, level_names,
             'zone_conditioned': {},
             'roof_flags': [],
             'conditioned_flags': [],
+            # Parallel to 'curves': each zone's inner loops (courtyards).
+            'holes': [],
+            'to_roof_flags': [],
         }
 
         for level_name, (combo, entry) in level_controls.items():
@@ -751,7 +816,11 @@ def run_ui(zones_by_level, active_level_names, level_names,
                 constraint = zone_override
                 custom_text = entry.Text
 
-            if constraint == "Custom":
+            to_roof = (constraint == TO_ROOF)
+            if to_roof:
+                # No level top: Grasshopper finds the roof above instead.
+                height = 0.0
+            elif constraint == "Custom":
                 try:
                     height = float(custom_text)
                 except ValueError:
@@ -771,12 +840,17 @@ def run_ui(zones_by_level, active_level_names, level_names,
             # The curve vertices are already the deliberate facets chosen in
             # revit_curve_to_rhino, so this just records them verbatim.
             data['curves'].append(curve_to_points(zone['curve']))
+            data['holes'].append([curve_to_points(hc) for hc in zone['holes']])
             data['heights'].append(height)
             data['names'].append(zone['name'])
             data['levels'].append(level_name)
             data['paths'].append(zone['path'])
-            data['roof_flags'].append(roof_on)
+            # The checkbox state is still kept in zone_roof_constraints so
+            # switching back off To Roof restores it, but a To Roof zone
+            # never gets an attic: a disabled checkbox can still be ticked.
+            data['roof_flags'].append(roof_on and not to_roof)
             data['conditioned_flags'].append(cond_val)
+            data['to_roof_flags'].append(to_roof)
 
         results['data'] = data
         form.DialogResult = WinForms.DialogResult.OK
@@ -844,9 +918,13 @@ else:
                     print("Total saved vertices: {} (avg {:.1f} per zone)".format(
                         total_verts,
                         total_verts / float(max(len(data['curves']), 1))))
-                    for name, lev, h in zip(data['names'], data['levels'],
-                                            data['heights']):
-                        print("  '{}' on '{}': {:.2f}{}".format(
-                            name, lev, h, UNITLABEL))
+                    for name, lev, h, to_roof, holes in zip(
+                            data['names'], data['levels'], data['heights'],
+                            data['to_roof_flags'], data['holes']):
+                        print("  '{}' on '{}': {}{}".format(
+                            name, lev,
+                            TO_ROOF.lower() if to_roof
+                            else "{:.2f}{}".format(h, UNITLABEL),
+                            ", {} hole(s)".format(len(holes)) if holes else ""))
 
                     expire_reader(READER_NICKNAME)
