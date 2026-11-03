@@ -151,7 +151,10 @@ def face_proj_loops(face_brep, tol):
     (not just the largest) is what lets covers() below treat a hole
     as a hole instead of ignoring it."""
     try:
-        edges = face_brep.DuplicateNakedEdgeCurves(True, False)
+        # (nakedOuter, nakedInner) - inner MUST be True or a face's hole
+        # edges never come back, every face looks solid, and a parapet
+        # ring "covers" (and deletes) everything drawn inside it.
+        edges = face_brep.DuplicateNakedEdgeCurves(True, True)
         if not edges:
             return None
         joined = rg.Curve.JoinCurves(list(edges), tol)
@@ -212,21 +215,58 @@ def plane_z_at(plane, x, y):
     return o.Z - (n.X * (x - o.X) + n.Y * (y - o.Y)) / n.Z
 
 
+def same_loop(c1, c2, tol):
+    """Coincident loops (the matching holes of a thickness twin). Booleans
+    on coincident curves are unreliable, so this is checked first."""
+    a1, a2 = curve_area(c1), curve_area(c2)
+    if abs(a1 - a2) > 0.01 * max(a1, a2, 1e-9):
+        return False
+    b1, b2 = c1.GetBoundingBox(True), c2.GetBoundingBox(True)
+    return (b1.Min.DistanceTo(b2.Min) <= tol and
+            b1.Max.DistanceTo(b2.Max) <= tol)
+
+
+def overlap_area(c1, c2, tol, cover_tol):
+    """Plan area shared by two closed loops, or None if it can't be
+    determined. Containment is resolved explicitly rather than trusted to
+    CreateBooleanIntersection - a face sitting wholly inside a hole is
+    exactly the case that matters here."""
+    if not rg.BoundingBox.Intersection(
+            c1.GetBoundingBox(True), c2.GetBoundingBox(True)).IsValid:
+        return 0.0
+    if same_loop(c1, c2, cover_tol):
+        return min(curve_area(c1), curve_area(c2))
+    rel = rg.Curve.PlanarClosedCurveRelationship(
+        c1, c2, rg.Plane.WorldXY, tol)
+    if rel == rg.RegionContainment.Disjoint:
+        return 0.0
+    if rel == rg.RegionContainment.AInsideB:
+        return curve_area(c1)
+    if rel == rg.RegionContainment.BInsideA:
+        return curve_area(c2)
+    res = rg.Curve.CreateBooleanIntersection(c1, c2, tol)
+    if not res:
+        return None
+    return sum(curve_area(c) for c in res)
+
+
 def covers(inner_loops, outer_loops, inner_area, tol, cover_tol):
     """Does outer_loops (a region, possibly with holes) contain
     inner_loops almost entirely (in plan)?
 
     The uncovered part of the inner face is whatever lies outside the
-    outer face's boundary PLUS whatever lies over one of its holes, so
-    a face sitting above a hole stays kept instead of being treated as
-    fully covered. Allows the inner to overhang by up to cover_tol
-    distance: the leftover sliver from an overhang of d has area ~
-    perimeter * d, so the allowance is perimeter * cover_tol (plus a
-    small 2%-area floor for boolean noise). Any boolean failure counts
-    as not covered, so a face is never dropped on an error."""
+    outer face's boundary PLUS whatever of the inner's material lies over
+    one of the outer's holes - the inner's own holes are taken off that,
+    so a thickness twin (same holes, top and bottom) still reads as
+    covered while a face sitting above a hole stays kept. Allows the
+    inner to overhang by up to cover_tol distance: the leftover sliver
+    from an overhang of d has area ~ perimeter * d, so the allowance is
+    perimeter * cover_tol (plus a small 2%-area floor for boolean noise).
+    Any boolean failure counts as not covered, so a face is never dropped
+    on an error."""
     if not inner_loops or not outer_loops or inner_area <= 0:
         return False
-    a_outer, _ = outer_and_holes(inner_loops)
+    a_outer, a_holes = outer_and_holes(inner_loops)
     b_outer, b_holes = outer_and_holes(outer_loops)
     try:
         outside = rg.Curve.CreateBooleanDifference(a_outer, b_outer, tol)
@@ -240,9 +280,15 @@ def covers(inner_loops, outer_loops, inner_area, tol, cover_tol):
                 return False
         rem = sum(curve_area(c) for c in outside)
         for hole in b_holes:
-            over_hole = rg.Curve.CreateBooleanIntersection(a_outer, hole, tol)
-            if over_hole:
-                rem += sum(curve_area(c) for c in over_hole)
+            over_hole = overlap_area(a_outer, hole, tol, cover_tol)
+            if over_hole is None:
+                return False
+            for a_hole in a_holes:
+                shared = overlap_area(a_hole, hole, tol, cover_tol)
+                if shared is None:
+                    return False
+                over_hole -= shared
+            rem += max(over_hole, 0.0)
     except Exception:
         return False
     allow = max(inner_area * 0.02, a_outer.GetLength() * cover_tol)

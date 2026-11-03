@@ -1,18 +1,32 @@
 #! python3
-import Rhino.Geometry as rg
 import math
+import Rhino
+import Rhino.Geometry as rg
 
 # Inputs:
 # bbox_breps     - list of window bounding box Breps
 # massing_breps  - list of floor massing Breps
 # ray_tolerance  - (optional) max search distance from window center to a
-#                  wall face (default 2.0)
+#                  face (default 2.0)
 # overlap_thresh - (optional) fraction of smaller bbox volume that must be
 #                  contained in larger to trigger dedup (default 0.6)
 # Output:
 # a - aperture rectangle surfaces
 # b - area of each aperture (see AREA_MODE_FITTED below)
 # c - debug lines (window center to hit point)
+#
+# Pipeline:
+#  1. Drop window boxes that mostly sit inside a bigger one.
+#  2. Snap each window to the exterior massing face directly in front of it.
+#  3. Fit each face's windows inside the face's true trimmed outline, merging
+#     any that end up overlapping, and build the aperture surfaces.
+#
+# FACE FRAME
+#  Every face is worked in its own 2D frame: u runs horizontally along the
+#  face, v runs up its slope, and the normal points out of the building. On
+#  a wall v is world Z, so walls behave exactly as they always have; on a
+#  pitched roof v runs up the pitch, so roof windows fit and build in the
+#  roof plane instead of being rejected.
 
 
 def opt(name, default):
@@ -31,266 +45,323 @@ AREA_MODE_FITTED = True
 
 REVEAL = 0.97          # keep a small reveal off the trim edges
 MIN_WIN_H = 0.2        # skip windows that can't fit at least this tall
+MIN_WIN_W = 0.05
 FIT_TOL = 0.001
+TOL = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
 
 # ── Face-candidate gating ─────────────────────────────────────────
-# A window is only ever placed on a vertical face. make_surface builds the
-# aperture on a vertical plane and face_polygon_uv treats v as world Z, so a
-# sloped face is not merely a bad match, it is outside the frame both of
-# those functions assume. Pitched roofs are rejected outright.
-VERTICAL_MAX_NZ = 0.10      # |normal.Z| ceiling for a face to count as a wall
-MIN_FACE_HEIGHT = 0.5       # ignore faces shorter than this
+DOWN_MAX_NZ = -0.10         # outward normal.Z below this is a floor/soffit
+MIN_FACE_AREA = 0.25        # ignore faces smaller than this
 NORMAL_ALIGN_MIN = 0.80     # face normal vs window axis, absolute dot
-OFFSET_ALIGN_MIN = 0.70     # window-to-face direction vs window axis
+THIN_RATIO = 0.5            # a window box gives a usable axis only when its
+                            # thinnest side is under this * the next one; a
+                            # world-aligned box of a tilted roof window, or of
+                            # a window in a 45deg wall, doesn't, and is then
+                            # matched on position alone
+PLANAR_TOL = max(TOL * 20.0, 0.01)  # slightly warped Revit faces still count
+FOOT_TOL = max(TOL * 10.0, 0.01)
+FOOT_REACH = 0.25           # the face must lie in front of the window to within
+                            # this fraction of the window's smaller side - so a
+                            # window straddling a split in a wall still sees
+                            # both pieces, but a face entirely above or beside
+                            # it (the inset part over a lip) doesn't qualify
+PROBE = max(TOL * 10.0, 0.005)     # step off a face for the exterior test
 MIN_FACE_AREA_RATIO = 0.8   # prefer faces at least this * window area
-MAJOR_RATIO = 0.5           # candidates within this fraction of the largest
-                            # area are treated as equally "major", then
-                            # resolved by distance
+DIST_TIE = 0.01             # candidates this close in distance are a tie,
+                            # broken by area (coplanar split faces)
 
 
-def bbox_volume(brep):
-    bbox = brep.GetBoundingBox(True)
-    d = bbox.Max - bbox.Min
-    return abs(d.X * d.Y * d.Z)
+# ── Step 1: dedup ─────────────────────────────────────────────────
+
+def bbox_volume(bb):
+    dv = bb.Max - bb.Min
+    return abs(dv.X * dv.Y * dv.Z)
 
 
-def bbox_intersection_volume(brep_a, brep_b):
-    a = brep_a.GetBoundingBox(True)
-    b = brep_b.GetBoundingBox(True)
-    ix = max(0, min(a.Max.X, b.Max.X) - max(a.Min.X, b.Min.X))
-    iy = max(0, min(a.Max.Y, b.Max.Y) - max(a.Min.Y, b.Min.Y))
-    iz = max(0, min(a.Max.Z, b.Max.Z) - max(a.Min.Z, b.Min.Z))
+def bbox_intersection_volume(bb_a, bb_b):
+    ix = max(0, min(bb_a.Max.X, bb_b.Max.X) - max(bb_a.Min.X, bb_b.Min.X))
+    iy = max(0, min(bb_a.Max.Y, bb_b.Max.Y) - max(bb_a.Min.Y, bb_b.Min.Y))
+    iz = max(0, min(bb_a.Max.Z, bb_b.Max.Z) - max(bb_a.Min.Z, bb_b.Min.Z))
     return ix * iy * iz
 
 
-def boxes_overlap(a, b):
-    if a is None or b is None or not a.IsValid or not b.IsValid:
-        return False
-    if a.Max.X < b.Min.X or b.Max.X < a.Min.X:
-        return False
-    if a.Max.Y < b.Min.Y or b.Max.Y < a.Min.Y:
-        return False
-    if a.Max.Z < b.Min.Z or b.Max.Z < a.Min.Z:
-        return False
-    return True
+def dedup_windows(boxes, thresh):
+    """Indices of the boxes to keep: of any pair where the overlap is at
+    least thresh of the smaller box, the smaller one is dropped."""
+    vols = [bbox_volume(bb) for bb in boxes]
+    drop = [False] * len(boxes)
+    for ia in range(len(boxes)):
+        for ib in range(ia + 1, len(boxes)):
+            if drop[ia] or drop[ib]:
+                continue
+            smaller = min(vols[ia], vols[ib])
+            if smaller < 1e-10:
+                continue
+            if bbox_intersection_volume(boxes[ia], boxes[ib]) / smaller >= thresh:
+                drop[ia if vols[ia] <= vols[ib] else ib] = True
+    return [k for k in range(len(boxes)) if not drop[k]]
 
 
-def rects_overlap_2d(r1, r2, tol=0.01):
-    """Check if two 2D rects (min_x, min_y, max_x, max_y) overlap"""
-    return not (r1[2] <= r2[0] + tol or
-                r2[2] <= r1[0] + tol or
-                r1[3] <= r2[1] + tol or
-                r2[3] <= r1[1] + tol)
+# ── Windows ───────────────────────────────────────────────────────
 
+def window_record(idx, brep):
+    """Center, corners, a rough area and - when the box is clearly thin in
+    one direction - the window's axis (its normal, either sign)."""
+    bb = brep.GetBoundingBox(True)
+    edges = sorted(((edge.GetLength(), edge.PointAtEnd - edge.PointAtStart)
+                    for edge in brep.Edges), key=lambda le: le[0])
 
-def make_surface(placement_center, x_axis, apt_w, apt_h):
-    aperture_plane = rg.Plane(
-        placement_center, x_axis, rg.Vector3d.ZAxis)
-    rect = rg.Rectangle3d(
-        aperture_plane,
-        rg.Interval(-apt_w / 2.0, apt_w / 2.0),
-        rg.Interval(-apt_h / 2.0, apt_h / 2.0))
-    srfs = rg.Brep.CreatePlanarBreps(rect.ToNurbsCurve(), FIT_TOL)
-    if srfs:
-        return srfs[0]
-    p0, p1, p2, p3 = [rect.Corner(k) for k in range(4)]
-    t1 = rg.Brep.CreateFromCornerPoints(p0, p1, p2, FIT_TOL)
-    t2 = rg.Brep.CreateFromCornerPoints(p0, p2, p3, FIT_TOL)
-    if t1 and t2:
-        joined = rg.Brep.JoinBreps([t1, t2], FIT_TOL)
-        return joined[0] if joined else None
-    return t1 or t2
-
-
-# ── Wall-face index (built once, reused by every window) ───────────
-
-def collect_wall_faces(massing_breps):
-    """Precompute every vertical face worth considering, with its trimmed
-    area, bounding box and horizontal normal. Doing this once removes a
-    DuplicateFace / AreaMassProperties call per window per face."""
-    recs = []
-    rejected_sloped = 0
-
-    for m_idx, mass_brep in enumerate(massing_breps):
-        if mass_brep is None:
+    # Distinct edge directions, shortest first (a box has three).
+    sides = []
+    for length, vec in edges:
+        if length < 1e-9 or not vec.Unitize():
             continue
-        for f_idx in range(mass_brep.Faces.Count):
-            face = mass_brep.Faces[f_idx]
+        if all(abs(vec * sv) < 0.99 for _, sv in sides):
+            sides.append((length, vec))
 
+    axis = None
+    if len(sides) >= 2 and sides[0][0] < THIN_RATIO * sides[1][0]:
+        axis = sides[0][1]
+    area = sides[-1][0] * sides[-2][0] if len(sides) >= 2 else 0.0
+
+    # The box's own corners, not its world-aligned bbox, so a rotated box
+    # isn't measured as bigger than it is.
+    corners = [vx.Location for vx in brep.Vertices] or list(bb.GetCorners())
+    return {'idx': idx, 'center': bb.Center, 'corners': corners,
+            'axis': axis, 'area': area}
+
+
+# ── Faces ─────────────────────────────────────────────────────────
+
+def outward_normal(brep, face, pt):
+    """(unit normal at pt, is_solid). For a closed brep the normal is
+    flipped to point out of the solid, decided by probing the geometry
+    rather than trusting the face/solid orientation flags. For an open brep
+    outward is unknown and the raw normal comes back."""
+    ok, u, v = face.ClosestPoint(pt)
+    if not ok:
+        return None, False
+    n = face.NormalAt(u, v)
+    if not n.Unitize():
+        return None, False
+    if not brep.IsSolid:
+        return n, False
+    if brep.IsPointInside(pt + n * PROBE, TOL, False):
+        n.Reverse()
+    return n, True
+
+
+def face_frame(origin, normal):
+    """Plane for a face: X horizontal along it, Y up its slope (world Z on
+    a wall). A flat face has no horizontal direction, so X falls back to
+    world X."""
+    x = rg.Vector3d.CrossProduct(rg.Vector3d.ZAxis, normal)
+    if not x.Unitize():
+        x = rg.Vector3d.XAxis - normal * (rg.Vector3d.XAxis * normal)
+        x.Unitize()
+    y = rg.Vector3d.CrossProduct(normal, x)
+    y.Unitize()
+    return rg.Plane(origin, x, y)
+
+
+def to_uv(rec, pt):
+    plane = rec['plane']
+    dv = pt - plane.Origin
+    return dv * plane.XAxis, dv * plane.YAxis
+
+
+def from_uv(rec, u, v):
+    plane = rec['plane']
+    return plane.Origin + plane.XAxis * u + plane.YAxis * v
+
+
+def collect_faces(massing_breps):
+    """Every planar, non-downward face worth snapping to, with its frame,
+    area and bounding box. Built once and reused by every window."""
+    recs = []
+    n_curved = 0
+    for m_idx, brep in enumerate(massing_breps):
+        if brep is None:
+            continue
+        for f_idx in range(brep.Faces.Count):
+            face = brep.Faces[f_idx]
             dup = face.DuplicateFace(False)
-            if dup is None:
+            amp = rg.AreaMassProperties.Compute(dup) if dup else None
+            if amp is None or abs(amp.Area) < MIN_FACE_AREA:
                 continue
-            bbox = dup.GetBoundingBox(True)
-            if bbox.Max.Z - bbox.Min.Z < MIN_FACE_HEIGHT:
-                continue
-
-            amp = rg.AreaMassProperties.Compute(dup)
-            if amp is None:
-                continue
-            area = abs(amp.Area)
-            if area <= 0.0:
+            if not face.IsPlanar(PLANAR_TOL):
+                n_curved += 1
                 continue
 
-            # Sample the normal at the trimmed centroid rather than at the
-            # middle of the surface domain, which for a trimmed face can sit
-            # outside the face entirely.
-            ok, cu, cv = face.ClosestPoint(amp.Centroid)
-            if not ok:
+            # Normal at the point of the trimmed face nearest its centroid:
+            # the middle of the surface domain, or the centroid of an
+            # L-shaped face, can sit outside the face entirely.
+            n_out, solid = outward_normal(
+                brep, face, dup.ClosestPoint(amp.Centroid))
+            if n_out is None:
                 continue
-            n = face.NormalAt(cu, cv)
-
-            if abs(n.Z) > VERTICAL_MAX_NZ:
-                # Horizontal floors/ceilings and pitched roofs both land here.
-                if abs(n.Z) < 0.9:
-                    rejected_sloped += 1
-                continue
-
-            nh = rg.Vector3d(n.X, n.Y, 0)
-            if not nh.Unitize():
-                continue
+            if solid and n_out.Z < DOWN_MAX_NZ:
+                continue                    # floors, soffits, overhang undersides
 
             recs.append({
                 'key': (m_idx, f_idx),
+                'brep_idx': m_idx,
                 'face': face,
-                'area': area,
-                'bbox': bbox,
-                'nh': nh
+                'dup': dup,
+                'area': abs(amp.Area),
+                'bbox': dup.GetBoundingBox(True),
+                'normal': n_out,
+                'solid': solid,
+                'plane': face_frame(amp.Centroid, n_out),
             })
-
-    print("Wall faces indexed: {} ({} sloped faces excluded)".format(
-        len(recs), rejected_sloped))
+    print("Faces indexed: {} ({} curved faces skipped)".format(
+        len(recs), n_curved))
     return recs
 
 
-def choose_face(center, wall_normal, win_bbox, win_area,
-                wall_faces, max_dist):
-    """Pick the major vertical face this window belongs to.
+def massing_index(massing_breps):
+    """(index, brep, bbox) of every closed massing solid. Open ones can't
+    answer IsPointInside, so a face buried in one isn't caught - reported,
+    since that silently brings back the wrong-face snapping."""
+    solids = [(k, mb, mb.GetBoundingBox(True))
+              for k, mb in enumerate(massing_breps)
+              if mb is not None and mb.IsSolid]
+    n_open = sum(1 for mb in massing_breps if mb is not None) - len(solids)
+    if n_open:
+        print("WARNING: {} massing brep(s) are not closed solids - faces "
+              "buried inside them can't be detected".format(n_open))
+    return solids
 
-    Gates, in order of how much junk they remove:
-      - IsPointOnFace rejects a face whose underlying surface passes near the
-        window but whose trimmed region does not. This is what stops a tiny
-        coplanar sliver from stealing the match, since ClosestPoint evaluates
-        the untrimmed surface and cannot tell them apart.
-      - normal alignment rejects walls running the wrong way
-      - offset alignment rejects a perpendicular return wall that happens to
-        be within max_dist off to the side
-    Ranking then prefers a face big enough to host the window, and among the
-    faces of comparable size takes the nearest.
-    """
-    query = rg.BoundingBox(win_bbox.Min, win_bbox.Max)
-    query.Inflate(max_dist)
 
-    cands = []
-    for rec in wall_faces:
-        if not boxes_overlap(rec['bbox'], query):
-            continue
-        align = abs(rec['nh'] * wall_normal)
-        if align < NORMAL_ALIGN_MIN:
-            continue
+def inside_other_mass(pt, owner_idx, solids):
+    for k, brep, bb in solids:
+        if k != owner_idx and bb.Contains(pt) and brep.IsPointInside(pt, TOL, True):
+            return True
+    return False
 
-        face = rec['face']
-        ok, u, v = face.ClosestPoint(center)
-        if not ok:
-            continue
 
-        # Must land inside the actual trimmed region, not just the plane.
-        rel = face.IsPointOnFace(u, v)
-        if rel == rg.PointFaceRelation.Exterior:
-            continue
+def is_exterior(rec, pt, solids):
+    """A face is exterior where the space just outside it isn't inside
+    another massing solid. This is what rejects a face buried in another
+    zone - the inset to-roof extrusion sitting inside the main zone's walls,
+    or a wall shared between two zones. With no known outward side, either
+    side being free counts."""
+    n = rec['normal']
+    sides = (n,) if rec['solid'] else (n, -n)
+    return any(not inside_other_mass(pt + s * PROBE, rec['brep_idx'], solids)
+               for s in sides)
 
-        pt = face.PointAt(u, v)
-        d = center.DistanceTo(pt)
-        if d > max_dist:
-            continue
 
-        if d > 1e-6:
-            off = pt - center
-            off.Unitize()
-            if abs(off * wall_normal) < OFFSET_ALIGN_MIN:
-                continue
+def face_hit(rec, win):
+    """(foot, on_face) for a face in front of the window, else None.
 
-        n = face.NormalAt(u, v)
-        if abs(n.Z) > VERTICAL_MAX_NZ:
-            continue
+    foot is the window center dropped perpendicular onto the face's plane;
+    on_face is the nearest point to it on the TRIMMED face. They match when
+    the face is directly in front of the window center, and may differ by
+    up to FOOT_REACH of the window's size when the window straddles the
+    face's edge. Any further and the face is above or beside the window,
+    not in front of it. face.ClosestPoint used to clamp to the face's edge
+    and accept exactly those faces."""
+    foot = rec['plane'].ClosestPoint(win['center'])
+    on_face = rec['dup'].ClosestPoint(foot)
+    apt_w, apt_h = window_size_on_face(win, rec)
+    reach = FOOT_TOL + FOOT_REACH * min(apt_w, apt_h)
+    if on_face.DistanceTo(foot) > reach:
+        return None
+    return foot, on_face
 
-        cands.append({
-            'rec': rec, 'pt': pt, 'dist': d,
-            'normal': n, 'align': align
-        })
 
+def choose_face(win, faces, solids, max_dist):
+    """The exterior face directly in front of the window: nearest first,
+    preferring one big enough to host the window, area breaking ties
+    between coplanar pieces of a split wall.
+
+    If the window's box axis rejects every face it is retried without it:
+    a narrow tilted skylight's world-aligned box can look thinnest across
+    its width rather than through its glass."""
+    cands = face_candidates(win, faces, solids, max_dist, win['axis'])
+    if not cands and win['axis'] is not None:
+        cands = face_candidates(win, faces, solids, max_dist, None)
     if not cands:
         return None
 
-    # Prefer faces that can actually host the window. If none can, fall back
-    # to the full set rather than dropping the window, since the fitting step
-    # downstream will shrink it.
-    adequate = [c for c in cands
-                if c['rec']['area'] >= win_area * MIN_FACE_AREA_RATIO]
-    pool = adequate if adequate else cands
-
-    top_area = max(c['rec']['area'] for c in pool)
-    major = [c for c in pool if c['rec']['area'] >= MAJOR_RATIO * top_area]
-    major.sort(key=lambda c: (c['dist'], -c['align']))
-    return major[0]
+    adequate = [cd for cd in cands
+                if cd['rec']['area'] >= win['area'] * MIN_FACE_AREA_RATIO]
+    pool = adequate or cands
+    nearest = min(cd['dist'] for cd in pool)
+    tied = [cd for cd in pool if cd['dist'] <= nearest + DIST_TIE]
+    return max(tied, key=lambda cd: cd['rec']['area'])
 
 
-# ── Face-polygon helpers (true trimmed boundary in the face's 2D frame)
+def face_candidates(win, faces, solids, max_dist, axis):
+    """Every exterior face in front of the window within max_dist, gated
+    on the window axis when one is given."""
+    center = win['center']
+    query = rg.BoundingBox(center, center)
+    query.Inflate(max_dist)
 
-def face_polygon_uv(face, x_axis):
-    """Return the face's OUTER boundary as a list of (u, v) points in the
-    face's local 2D frame:  u = P . x_axis (horizontal along the wall),
-    v = P.Z (world height).  This frame is undistorted only for vertical
-    faces - which is why choose_face rejects anything sloped."""
-    loop = face.OuterLoop
-    if loop is None:
-        return None
-    crv = loop.To3dCurve()
+    cands = []
+    for rec in faces:
+        if not rg.BoundingBox.Intersection(rec['bbox'], query).IsValid:
+            continue
+        if axis is not None and abs(rec['normal'] * axis) < NORMAL_ALIGN_MIN:
+            continue
+        hit = face_hit(rec, win)
+        if hit is None:
+            continue
+        foot, on_face = hit
+        dist = center.DistanceTo(foot)
+        if dist > max_dist or not is_exterior(rec, on_face, solids):
+            continue
+        cands.append({'rec': rec, 'pt': foot, 'dist': dist})
+    return cands
+
+
+# ── Face outline in the face frame ────────────────────────────────
+
+def polygon_centroid(pts):
+    n = len(pts)
+    area2 = cx = cy = 0.0
+    for k in range(n):
+        x0, y0 = pts[k]
+        x1, y1 = pts[(k + 1) % n]
+        cr = x0 * y1 - x1 * y0
+        area2 += cr
+        cx += (x0 + x1) * cr
+        cy += (y0 + y1) * cr
+    if abs(area2) < 2e-9:
+        return (sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n)
+    return (cx / (3.0 * area2), cy / (3.0 * area2))
+
+
+def face_outline(rec):
+    """The face's OUTER boundary in its own frame, as a dict with the closed
+    curve (on world XY, for Contains), centroid and uv bounds, or None."""
+    loop = rec['face'].OuterLoop
+    crv = loop.To3dCurve() if loop is not None else None
     if crv is None:
         return None
-
-    pts3d = []
     # Massing loops are straight segments, so the exact polyline gives the
-    # true corners (incl. the gable apex) with no sampling round-off.
+    # true corners (incl. a gable apex) with no sampling round-off.
     got, pline = crv.TryGetPolyline()
     if got and pline is not None and pline.Count >= 2:
         pts3d = [pline[k] for k in range(pline.Count)]
     else:
-        params = crv.DivideByCount(120, True)
-        if not params:
-            params = [crv.Domain.Min, crv.Domain.Max]
+        params = crv.DivideByCount(120, True) or [crv.Domain.Min, crv.Domain.Max]
         pts3d = [crv.PointAt(t) for t in params]
+    uv = [to_uv(rec, p) for p in pts3d]
+    if len(uv) < 3:
+        return None
 
-    pts_uv = []
-    for p in pts3d:
-        u = p.X * x_axis.X + p.Y * x_axis.Y
-        pts_uv.append((u, p.Z))
-    return pts_uv
-
-
-def build_poly_crv(pts_uv):
-    pl_pts = [rg.Point3d(u, v, 0) for (u, v) in pts_uv]
+    pl_pts = [rg.Point3d(pu, pv, 0) for pu, pv in uv]
     if pl_pts[0].DistanceTo(pl_pts[-1]) > 1e-9:
         pl_pts.append(pl_pts[0])
-    return rg.PolylineCurve(pl_pts)
-
-
-def polygon_centroid(pts):
-    n = len(pts)
-    A = 0.0
-    cx = 0.0
-    cy = 0.0
-    for i in range(n):
-        x0, y0 = pts[i]
-        x1, y1 = pts[(i + 1) % n]
-        cr = x0 * y1 - x1 * y0
-        A += cr
-        cx += (x0 + x1) * cr
-        cy += (y0 + y1) * cr
-    A *= 0.5
-    if abs(A) < 1e-9:
-        return (sum(p[0] for p in pts) / n,
-                sum(p[1] for p in pts) / n)
-    return (cx / (6.0 * A), cy / (6.0 * A))
+    return {
+        'crv': rg.PolylineCurve(pl_pts),
+        'centroid': polygon_centroid(uv),
+        'u_min': min(p[0] for p in uv), 'u_max': max(p[0] for p in uv),
+        'v_min': min(p[1] for p in uv), 'v_max': max(p[1] for p in uv),
+    }
 
 
 # ── Rectangle-in-polygon fit (shrink + reposition) ─────────────────
@@ -304,310 +375,201 @@ def clamp(val, lo, hi):
 def rect_sample_pts(cu, cv, w, h, n_edge=3):
     """Perimeter + center samples of a rect, dense enough to catch a
     sloped/concave trim edge cutting across a side."""
-    hw = w / 2.0
-    hh = h / 2.0
-    pts = []
+    hw, hh = w / 2.0, h / 2.0
+    pts = [(cu, cv)]
     for k in range(n_edge + 2):
-        t = k / (n_edge + 1.0)
-        x = cu - hw + t * w
-        pts.append((x, cv - hh))
-        pts.append((x, cv + hh))
+        x = cu - hw + w * k / (n_edge + 1.0)
+        pts += [(x, cv - hh), (x, cv + hh)]
     for k in range(1, n_edge + 1):
-        t = k / (n_edge + 1.0)
-        y = cv - hh + t * h
-        pts.append((cu - hw, y))
-        pts.append((cu + hw, y))
-    pts.append((cu, cv))
+        y = cv - hh + h * k / (n_edge + 1.0)
+        pts += [(cu - hw, y), (cu + hw, y)]
     return pts
 
 
-def rect_inside(poly_crv, cu, cv, w, h, tol):
-    for (x, y) in rect_sample_pts(cu, cv, w, h):
-        pc = poly_crv.Contains(
-            rg.Point3d(x, y, 0), rg.Plane.WorldXY, tol)
-        if pc == rg.PointContainment.Outside:
-            return False
-    return True
+def rect_inside(outline, cu, cv, w, h):
+    crv = outline['crv']
+    return all(crv.Contains(rg.Point3d(x, y, 0), rg.Plane.WorldXY, FIT_TOL)
+               != rg.PointContainment.Outside
+               for x, y in rect_sample_pts(cu, cv, w, h))
 
 
-def max_scale(poly_crv, cu, cv, want_w, want_h,
-              u_min, u_max, v_min, v_max, tol):
-    """Largest scale (<=1) of the want-size rect that is fully inside the
-    polygon, centered near (cu, cv) but clamped into the uv bounds."""
-    ccu = clamp(cu, u_min + want_w / 2.0, u_max - want_w / 2.0)
-    ccv = clamp(cv, v_min + want_h / 2.0, v_max - want_h / 2.0)
-    if rect_inside(poly_crv, ccu, ccv, want_w, want_h, tol):
-        return 1.0, ccu, ccv
+def clamped_center(outline, cu, cv, w, h):
+    return (clamp(cu, outline['u_min'] + w / 2.0, outline['u_max'] - w / 2.0),
+            clamp(cv, outline['v_min'] + h / 2.0, outline['v_max'] - h / 2.0))
+
+
+def max_scale(outline, cu, cv, want_w, want_h):
+    """Largest scale (<=1) of the want-size rect that fits inside the
+    outline, centered near (cu, cv) but clamped into its bounds."""
+    tu, tv = clamped_center(outline, cu, cv, want_w, want_h)
+    if rect_inside(outline, tu, tv, want_w, want_h):
+        return 1.0, tu, tv
     lo, hi = 0.0, 1.0
-    best_cu, best_cv = ccu, ccv
+    best = (tu, tv)
     for _ in range(14):
         mid = (lo + hi) / 2.0
-        w = want_w * mid
-        h = want_h * mid
-        tu = clamp(cu, u_min + w / 2.0, u_max - w / 2.0)
-        tv = clamp(cv, v_min + h / 2.0, v_max - h / 2.0)
-        if rect_inside(poly_crv, tu, tv, w, h, tol):
-            lo = mid
-            best_cu, best_cv = tu, tv
+        tu, tv = clamped_center(outline, cu, cv, want_w * mid, want_h * mid)
+        if rect_inside(outline, tu, tv, want_w * mid, want_h * mid):
+            lo, best = mid, (tu, tv)
         else:
             hi = mid
-    return lo, best_cu, best_cv
+    return lo, best[0], best[1]
 
 
-def fit_rect(poly_crv, cen_u, cen_v, anchor_u, anchor_v,
-             want_w, want_h, u_min, u_max, v_min, v_max, tol):
+def fit_rect(outline, anchor_u, anchor_v, want_w, want_h):
     """Fit a want_w x want_h rectangle (aspect ratio preserved) inside the
-    polygon. Try the anchor first to respect the window's real position,
-    then blends toward the face centroid and downward nudges so a window
-    riding up into a gable/spike drops back into the real face mass.
-    Returns (final_w, final_h, center_u, center_v)."""
-    span_v = max(v_max - v_min, 0.01)
-    cand = []
-    for bu in (anchor_u, (anchor_u + cen_u) / 2.0, cen_u):
-        for bv in (anchor_v,
-                   anchor_v - 0.15 * span_v,
-                   (anchor_v + cen_v) / 2.0,
-                   cen_v):
-            cand.append((bu, bv))
+    outline. Tries the anchor first to respect the window's real position,
+    then blends toward the face centroid and nudges down so a window riding
+    up into a gable drops back into the real face mass. The biggest fit
+    wins; near-equal fits go to the one nearest the anchor.
+    Returns a fitted-window dict."""
+    cen_u, cen_v = outline['centroid']
+    span_v = max(outline['v_max'] - outline['v_min'], 0.01)
+    starts = [(bu, bv)
+              for bu in (anchor_u, (anchor_u + cen_u) / 2.0, cen_u)
+              for bv in (anchor_v, anchor_v - 0.15 * span_v,
+                         (anchor_v + cen_v) / 2.0, cen_v)]
 
     best = None      # (scale, cu, cv, dist_to_anchor)
-    for (bu, bv) in cand:
-        s, cu, cv = max_scale(
-            poly_crv, bu, bv, want_w, want_h,
-            u_min, u_max, v_min, v_max, tol)
-        d = ((cu - anchor_u) ** 2 + (cv - anchor_v) ** 2) ** 0.5
-        if best is None:
-            best = (s, cu, cv, d)
-        elif s > best[0] + 0.02:
-            best = (s, cu, cv, d)
-        elif abs(s - best[0]) <= 0.02 and d < best[3]:
-            best = (s, cu, cv, d)
+    for bu, bv in starts:
+        s, cu, cv = max_scale(outline, bu, bv, want_w, want_h)
+        dist = math.hypot(cu - anchor_u, cv - anchor_v)
+        if best is None or s > best[0] + 0.02 or \
+                (abs(s - best[0]) <= 0.02 and dist < best[3]):
+            best = (s, cu, cv, dist)
 
     s, cu, cv, _ = best
-    return want_w * s, want_h * s, cu, cv
+    return fitted_window(cu, cv, want_w * s, want_h * s)
 
 
-# ── Step 1: deduplicate overlapping window bboxes ─────────────────
+def fitted_window(cu, cv, w, h, glaze_area=0.0):
+    return {'cu': cu, 'cv': cv, 'w': w, 'h': h, 'glaze_area': glaze_area,
+            'rect': (cu - w / 2.0, cv - h / 2.0, cu + w / 2.0, cv + h / 2.0)}
 
-n = len(bbox_breps)
-volumes = [bbox_volume(b) for b in bbox_breps]
-discard = [False] * n
 
-for i in range(n):
-    if discard[i]:
-        continue
-    for j in range(n):
-        if i == j or discard[j]:
-            continue
-        overlap = bbox_intersection_volume(
-            bbox_breps[i], bbox_breps[j])
-        smaller_vol = min(volumes[i], volumes[j])
-        if smaller_vol < 1e-10:
-            continue
-        if overlap / smaller_vol >= overlap_thresh:
-            if volumes[i] <= volumes[j]:
-                discard[i] = True
-                break
-            else:
-                discard[j] = True
+def rects_overlap(r1, r2, tol=0.01):
+    """Two (min_u, min_v, max_u, max_v) rects overlap."""
+    return not (r1[2] <= r2[0] + tol or r2[2] <= r1[0] + tol or
+                r1[3] <= r2[1] + tol or r2[3] <= r1[1] + tol)
 
-active_indices = [i for i in range(n) if not discard[i]]
-print("Windows after dedup: {} / {}".format(
-    len(active_indices), n))
 
-# ── Step 2: match each active window to its major wall face ────────
-
-wall_faces = collect_wall_faces(massing_breps)
-
-face_results = {}
-debug_lines = [None] * n
-
-for i in active_indices:
-    bbox_brep = bbox_breps[i]
-
-    vmp = rg.VolumeMassProperties.Compute(bbox_brep)
-    center = vmp.Centroid
-
-    shortest_len = float('inf')
-    shortest_edge = None
-    for edge in bbox_brep.Edges:
-        length = edge.GetLength()
-        if length < shortest_len:
-            shortest_len = length
-            shortest_edge = edge
-
-    if shortest_edge:
-        wall_normal = (shortest_edge.PointAtEnd -
-                       shortest_edge.PointAtStart)
-        wall_normal.Unitize()
-    else:
-        wall_normal = rg.Vector3d.XAxis
-
-    win_bbox = bbox_brep.GetBoundingBox(True)
-    win_world_width = win_bbox.Max.X - win_bbox.Min.X
-    win_world_depth = win_bbox.Max.Y - win_bbox.Min.Y
-    win_world_height = win_bbox.Max.Z - win_bbox.Min.Z
-    approx_area = math.sqrt(
-        win_world_width ** 2 + win_world_depth ** 2) * win_world_height
-
-    pick = choose_face(center, wall_normal, win_bbox, approx_area,
-                       wall_faces, ray_tolerance)
-
-    if pick is None:
-        print("Window {}: NO MATCH (no vertical face within {})".format(
-            i, ray_tolerance))
-        continue
-
-    best_face = pick['rec']['face']
-    best_face_key = pick['rec']['key']
-    best_face_normal = pick['normal']
-    best_hit_pt = pick['pt']
-
-    debug_lines[i] = rg.Line(center, best_hit_pt)
-
-    face_normal_h = rg.Vector3d(
-        best_face_normal.X, best_face_normal.Y, 0)
-    face_normal_h.Unitize()
-    x_axis = rg.Vector3d.CrossProduct(
-        rg.Vector3d.ZAxis, face_normal_h)
-    x_axis.Unitize()
-
-    x_coords = [v.X * x_axis.X + v.Y * x_axis.Y
-                for v in win_bbox.GetCorners()]
-    apt_w = max(x_coords) - min(x_coords)
-    apt_h = win_bbox.Max.Z - win_bbox.Min.Z
-
-    if apt_w < 0.01:
-        apt_w = math.sqrt(
-            win_world_width ** 2 + win_world_depth ** 2)
-
-    if best_face_key not in face_results:
-        face_results[best_face_key] = {
-            'face': best_face,
-            'face_normal': best_face_normal,
-            'x_axis': x_axis,
-            'windows': []
-        }
-
-    face_results[best_face_key]['windows'].append({
-        'idx': i,
-        'hit_pt': best_hit_pt,
-        'hit_local_x': best_hit_pt.X * x_axis.X +
-                       best_hit_pt.Y * x_axis.Y,
-        'apt_w': apt_w,
-        'apt_h': apt_h,
-        'area': apt_w * apt_h
-    })
-
-# ── Step 3: fit windows to the true face polygon ──────────────────
-
-aperture_surfaces = []
-aperture_areas = []
-
-for face_key, fr in face_results.items():
-    face = fr['face']
-    x_axis = fr['x_axis']
-    windows = fr['windows']
-
-    poly_uv = face_polygon_uv(face, x_axis)
-    if not poly_uv or len(poly_uv) < 3:
-        print("Face {}: could not build polygon".format(face_key))
-        continue
-
-    poly_crv = build_poly_crv(poly_uv)
-    cen_u, cen_v = polygon_centroid(poly_uv)
-    u_min = min(p[0] for p in poly_uv)
-    u_max = max(p[0] for p in poly_uv)
-    v_min = min(p[1] for p in poly_uv)
-    v_max = max(p[1] for p in poly_uv)
-
-    # Reference world point to rebuild world XY from a local-u coordinate.
-    face_world_mid = face.PointAt(face.Domain(0).Mid, face.Domain(1).Mid)
-    ref_local_u = (face_world_mid.X * x_axis.X +
-                   face_world_mid.Y * x_axis.Y)
-
-    # Fit each window against the real polygon (shrink + reposition).
-    fitted = []
-    for w in windows:
-        au = w['hit_local_x']
-        av = w['hit_pt'].Z
-        fw, fh, cu, cv = fit_rect(
-            poly_crv, cen_u, cen_v, au, av,
-            w['apt_w'], w['apt_h'],
-            u_min, u_max, v_min, v_max, FIT_TOL)
-        if fh < MIN_WIN_H or fw < 0.05:
-            print("Face {}: window {} too small to fit".format(
-                face_key, w['idx']))
-            continue
-        fitted.append({
-            'w': fw, 'h': fh, 'cu': cu, 'cv': cv,
-            'glaze_area': w['area'],
-            'rect': (cu - fw / 2.0, cv - fh / 2.0,
-                     cu + fw / 2.0, cv + fh / 2.0)
-        })
-
-    # Merge fitted windows that overlap, then refit the merged rect back
-    # into the polygon so the merged opening also respects the trim.
+def merge_overlapping(fitted, outline):
+    """Merge fitted windows that overlap into their bounding rect, refit
+    that back into the outline, and repeat until nothing overlaps."""
     merged = True
     while merged:
         merged = False
-        new_fitted = []
+        out = []
         used = [False] * len(fitted)
-        for fi in range(len(fitted)):
-            if used[fi]:
+        for ia, fa in enumerate(fitted):
+            if used[ia]:
                 continue
-            group = [fitted[fi]]
-            used[fi] = True
-            for fj in range(fi + 1, len(fitted)):
-                if used[fj]:
-                    continue
-                if rects_overlap_2d(fitted[fi]['rect'],
-                                    fitted[fj]['rect']):
-                    group.append(fitted[fj])
-                    used[fj] = True
-                    merged = True
+            used[ia] = True
+            group = [fa]
+            for ib in range(ia + 1, len(fitted)):
+                if not used[ib] and rects_overlap(fa['rect'], fitted[ib]['rect']):
+                    group.append(fitted[ib])
+                    used[ib] = True
             if len(group) == 1:
-                new_fitted.append(group[0])
-            else:
-                min_x = min(g['rect'][0] for g in group)
-                min_y = min(g['rect'][1] for g in group)
-                max_x = max(g['rect'][2] for g in group)
-                max_y = max(g['rect'][3] for g in group)
-                gcu = (min_x + max_x) / 2.0
-                gcv = (min_y + max_y) / 2.0
-                mfw, mfh, mcu, mcv = fit_rect(
-                    poly_crv, cen_u, cen_v, gcu, gcv,
-                    max_x - min_x, max_y - min_y,
-                    u_min, u_max, v_min, v_max, FIT_TOL)
-                new_fitted.append({
-                    'w': mfw, 'h': mfh, 'cu': mcu, 'cv': mcv,
-                    'glaze_area': sum(g['glaze_area'] for g in group),
-                    'rect': (mcu - mfw / 2.0, mcv - mfh / 2.0,
-                             mcu + mfw / 2.0, mcv + mfh / 2.0)
-                })
-        fitted = new_fitted
+                out.append(fa)
+                continue
+            merged = True
+            u0 = min(gw['rect'][0] for gw in group)
+            v0 = min(gw['rect'][1] for gw in group)
+            u1 = max(gw['rect'][2] for gw in group)
+            v1 = max(gw['rect'][3] for gw in group)
+            refit = fit_rect(outline, (u0 + u1) / 2.0, (v0 + v1) / 2.0,
+                             u1 - u0, v1 - v0)
+            refit['glaze_area'] = sum(gw['glaze_area'] for gw in group)
+            out.append(refit)
+        fitted = out
+    return fitted
 
-    # Build surfaces from the final fitted windows.
-    for fwd in fitted:
-        fw = fwd['w'] * REVEAL
-        fh = fwd['h'] * REVEAL
-        cu = fwd['cu']
-        cv = fwd['cv']
 
-        dx = cu - ref_local_u
-        world_x = face_world_mid.X + dx * x_axis.X
-        world_y = face_world_mid.Y + dx * x_axis.Y
-        placement_center = rg.Point3d(world_x, world_y, cv)
+def make_surface(plane, apt_w, apt_h):
+    rect = rg.Rectangle3d(plane,
+                          rg.Interval(-apt_w / 2.0, apt_w / 2.0),
+                          rg.Interval(-apt_h / 2.0, apt_h / 2.0))
+    srfs = rg.Brep.CreatePlanarBreps(rect.ToNurbsCurve(), FIT_TOL)
+    if srfs:
+        return srfs[0]
+    p0, p1, p2, p3 = [rect.Corner(k) for k in range(4)]
+    t1 = rg.Brep.CreateFromCornerPoints(p0, p1, p2, FIT_TOL)
+    t2 = rg.Brep.CreateFromCornerPoints(p0, p2, p3, FIT_TOL)
+    if t1 and t2:
+        joined = rg.Brep.JoinBreps([t1, t2], FIT_TOL)
+        return joined[0] if joined else None
+    return t1 or t2
 
-        srf = make_surface(placement_center, x_axis, fw, fh)
+
+def window_size_on_face(win, rec):
+    """Window width/height measured along the face's own u/v axes."""
+    us, vs = zip(*(to_uv(rec, p) for p in win['corners']))
+    apt_w = max(us) - min(us)
+    apt_h = max(vs) - min(vs)
+    if apt_w < 0.01:
+        apt_w = math.sqrt(max(win['area'], 0.0))
+    return apt_w, apt_h
+
+
+# ── Main ──────────────────────────────────────────────────────────
+
+n_win = len(bbox_breps)
+active = dedup_windows([bb.GetBoundingBox(True) for bb in bbox_breps],
+                       overlap_thresh)
+print("Windows after dedup: {} / {}".format(len(active), n_win))
+
+faces = collect_faces(massing_breps)
+solids = massing_index(massing_breps)
+
+# Step 2: snap each window to its face, grouped by face.
+by_face = {}
+debug_lines = [None] * n_win
+for idx in active:
+    win = window_record(idx, bbox_breps[idx])
+    pick = choose_face(win, faces, solids, ray_tolerance)
+    if pick is None:
+        print("Window {}: NO MATCH (no exterior face within {})".format(
+            idx, ray_tolerance))
+        continue
+    rec = pick['rec']
+    debug_lines[idx] = rg.Line(win['center'], pick['pt'])
+    apt_w, apt_h = window_size_on_face(win, rec)
+    hit_u, hit_v = to_uv(rec, pick['pt'])
+    by_face.setdefault(rec['key'], (rec, []))[1].append({
+        'idx': idx, 'u': hit_u, 'v': hit_v,
+        'w': apt_w, 'h': apt_h,
+    })
+
+# Step 3: fit each face's windows inside its outline and build surfaces.
+aperture_surfaces = []
+aperture_areas = []
+for face_key, (rec, wins) in by_face.items():
+    outline = face_outline(rec)
+    if outline is None:
+        print("Face {}: could not build outline".format(face_key))
+        continue
+
+    fitted = []
+    for w in wins:
+        fw = fit_rect(outline, w['u'], w['v'], w['w'], w['h'])
+        if fw['h'] < MIN_WIN_H or fw['w'] < MIN_WIN_W:
+            print("Face {}: window {} too small to fit".format(face_key, w['idx']))
+            continue
+        fw['glaze_area'] = w['w'] * w['h']
+        fitted.append(fw)
+
+    for fw in merge_overlapping(fitted, outline):
+        apt_w, apt_h = fw['w'] * REVEAL, fw['h'] * REVEAL
+        center = from_uv(rec, fw['cu'], fw['cv'])
+        plane = rg.Plane(center, rec['plane'].XAxis, rec['plane'].YAxis)
+        srf = make_surface(plane, apt_w, apt_h)
         if srf:
             aperture_surfaces.append(srf)
-            if AREA_MODE_FITTED:
-                aperture_areas.append(fw * fh)
-            else:
-                aperture_areas.append(fwd['glaze_area'])
-            print("Face {}: window {:.2f}x{:.2f}m at z={:.2f}".format(
-                face_key, fw, fh, cv))
+            aperture_areas.append(apt_w * apt_h if AREA_MODE_FITTED
+                                  else fw['glaze_area'])
+            print("Face {}: window {:.2f}x{:.2f} at z={:.2f}".format(
+                face_key, apt_w, apt_h, center.Z))
 
 a = aperture_surfaces
 b = aperture_areas
