@@ -6,7 +6,9 @@ Per-zone boolean union of zone + attic solids. One solid out per zone in.
 
 Rhino 8 Grasshopper Python 3 component. The same script drives two components:
 
-    MASS_AtticBoolean   Z + R wired, single = True (default)
+    MASS_AtticBoolean   Z + R + mode + names wired: builds the final massing
+                        from MASS_ExtrudeReader's routing (see ZONE MODES)
+    MASS_AtticBoolean   Z + R wired, single = True (default), mode unwired
     MASS_AtticBoolean2  R only, single = False. Plain per-branch union of one
                         tree; every resulting solid is kept (was WNDW_Clean).
 
@@ -14,11 +16,15 @@ COMPONENT SETUP
     Input   Z       Brep   Access = TREE    zone solids, one branch per zone (optional)
     Input   R       Brep   Access = TREE    attic solids, same paths as Z
     Input   single  bool   Access = ITEM    consolidate to one solid per path (optional,
-                                            default True)
+                                            default True). Ignored when mode is wired.
+    Input   mode    str    Access = TREE    (optional) MASS_ExtrudeReader's modes
+    Input   names   str    Access = TREE    (optional) MASS_ExtrudeReader's names
     Input   run     bool   Access = ITEM
 
     Output  A     unioned solids per path. With single, exactly one per path
-                  (null if the branch produced none)
+                  (null if the branch produced none). With mode: the final
+                  massing, see ZONE MODES.
+    Output  N     with mode: the zone name of every solid in A, same paths
     Output  D     discarded geometry - fragments and unmergeable leftovers
     Output  L     per-branch log
 
@@ -43,6 +49,22 @@ WHY THE ZONE INPUT MATTERS
     correct for genuinely detached geometry but inflates the solid count on attic
     fragments. Anchoring on the zone makes "which of these is the zone" answerable
     instead of a guess by size.
+
+ZONE MODES
+    With mode wired, Z is MASS_ExtrudeReader's zones and R is what Solid
+    Intersection cut from its probes (the attics, or the To Roof masses), all
+    on the zone paths. Per zone:
+        none      the zone solid, as is
+        attached  zone and attic pieces unioned into one solid
+        detached  the zone, plus the attic pieces merged among themselves,
+                  each on a sub-path {zone;k} named "<zone> Attic k+1"
+        to_roof   the roof intersection merged into one solid with the zone's
+                  name (any separate extra solids on sub-paths, "<zone> Part 2"...)
+    A and N then hold exactly one solid and its name per branch, with no nulls:
+    a zone that fails is left out of both, and logged. So they can be
+    flattened, FMerged and SolidIntersected side by side and still pair up
+    in CFG_Bake. This replaces the ATTIC PARSING cluster, the attached/detached
+    culls, the second AtticBoolean and CFG_ZoneName.
 
 TUNING
     Everything is in the CONFIG block below. REL_VOL_FRAGMENT is the one most
@@ -479,6 +501,79 @@ def process_branch(zone_items, attic_items, tol, single):
 
 
 # --------------------------------------------------------------------------
+# zone modes (mode + names wired, from MASS_ExtrudeReader)
+# --------------------------------------------------------------------------
+
+NONE, ATTACHED, DETACHED, TO_ROOF = "none", "attached", "detached", "to_roof"
+
+
+def attic_name(zone_name, i):
+    """Name of the i-th (0-based) detached attic piece of a zone."""
+    return "{} Attic {}".format(zone_name, i + 1)
+
+
+def part_name(zone_name, i):
+    """Name of the i-th (0-based) extra solid of a To Roof zone; the first
+    solid keeps the zone's own name."""
+    return zone_name if i == 0 else "{} Part {}".format(zone_name, i + 1)
+
+
+def zone_outputs(mode, zone_name, zone_items, piece_items, merge, size, place):
+    """
+    What one zone contributes to the massing: [(sub, solid, name)], where
+    sub is None for the zone's own path and k for the sub-path {path;k}.
+
+    merge(zone_items, piece_items, single) -> (solids, discards, notes) is
+    process_branch with the tolerance bound; size(solid) ranks solids (volume)
+    and place(solid) orders them (left to right, front to back) so attic
+    numbers don't change between runs. Returns (outputs, discards, notes).
+    Nulls never reach the outputs: a solid that fails is left out together
+    with its name, so massing and names stay in step.
+    """
+    zone_items = [z for z in zone_items if z is not None]
+    piece_items = [p for p in piece_items if p is not None]
+    notes = []
+    discards = []
+    zone = zone_items[0] if zone_items else None
+    if len(zone_items) > 1:
+        notes.append("%d zone solids on this path, kept the first" % len(zone_items))
+
+    if mode == TO_ROOF:
+        if not piece_items:
+            notes.append("To Roof zone with no roof above it: left out")
+            return [], discards, notes
+        solids, discards, more = merge([], piece_items, False)
+        notes.extend(more)
+        solids = sorted([s for s in solids if s is not None], key=size, reverse=True)
+        if len(solids) > 1:
+            notes.append("roof intersection gave %d separate solids" % len(solids))
+        return [(None if i == 0 else i, s, part_name(zone_name, i))
+                for i, s in enumerate(solids)], discards, notes
+
+    if zone is None:
+        notes.append("no zone solid: left out")
+        return [], discards, notes
+
+    if mode == ATTACHED and piece_items:
+        solids, discards, more = merge([zone], piece_items, True)
+        notes.extend(more)
+        solid = solids[0] if solids and solids[0] is not None else zone
+        return [(None, solid, zone_name)], discards, notes
+
+    out = [(None, zone, zone_name)]
+    if mode == DETACHED and piece_items:
+        solids, discards, more = merge([], piece_items, False)
+        notes.extend(more)
+        solids = sorted([s for s in solids if s is not None], key=place)
+        out.extend((i, s, attic_name(zone_name, i)) for i, s in enumerate(solids))
+    elif mode in (ATTACHED, DETACHED):
+        notes.append("attic zone with no roof above it: zone only")
+    elif piece_items:
+        notes.append("%d attic piece(s) on a zone without an attic, ignored" % len(piece_items))
+    return out, discards, notes
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -492,6 +587,7 @@ def opt(name, default):
 A = DataTree[object]()
 D = DataTree[object]()
 L = DataTree[object]()
+N = DataTree[object]()
 
 
 def tree_branches(tree):
@@ -516,7 +612,67 @@ def path_sort_key(path_str):
     return tuple(int(x) for x in path_str.strip('{}').split(';') if x.strip())
 
 
-if run:
+def first_item(branch_map, key, default=None):
+    items = branch_map.get(key, (None, []))[1]
+    for item in items:
+        if item is not None:
+            return str(getattr(item, "Value", item))
+    return default
+
+
+def solid_volume(b):
+    return fast_volume(b)
+
+
+def solid_place(b):
+    c = b.GetBoundingBox(True).Center
+    return (round(c.X, 3), round(c.Y, 3), round(c.Z, 3))
+
+
+def run_modes(tol):
+    """Final massing and names from MASS_ExtrudeReader's routing."""
+    zone_map = tree_branches(opt('Z', None))
+    piece_map = tree_branches(opt('R', None))
+    mode_map = tree_branches(opt('mode', None))
+    name_map = tree_branches(opt('names', None))
+
+    def merge(zone_items, piece_items, single):
+        return process_branch(zone_items, piece_items, tol, single)
+
+    counts = {}
+    n_out = 0
+    for k in sorted(mode_map, key=path_sort_key):
+        path = mode_map[k][0]
+        mode = first_item(mode_map, k, NONE).strip().lower()
+        zone_name = first_item(name_map, k, "Zone " + k)
+        outputs, discards, notes = zone_outputs(
+            mode, zone_name, [as_brep(z) for z in zone_map.get(k, (None, []))[1]],
+            [as_brep(p) for p in piece_map.get(k, (None, []))[1]],
+            merge, solid_volume, solid_place)
+        counts[mode] = counts.get(mode, 0) + 1
+        for sub_index, solid, name in outputs:
+            out_path = path if sub_index is None else path.AppendElement(sub_index)
+            A.Add(solid, out_path)
+            N.Add(name, out_path)
+            n_out += 1
+        for d in discards:
+            D.Add(d, path)
+        for n in notes:
+            L.Add("%s (%s): %s" % (zone_name, mode, n), path)
+            if "left out" in n:
+                print("!! %s: %s" % (zone_name, n))
+    stray = [k for k in piece_map if k not in mode_map]
+    if stray:
+        print("!! %d piece branch(es) on paths with no zone: %s" % (len(stray), ", ".join(stray[:5])))
+    print("Zones: %d (%s), solids out: %d" % (
+        len(mode_map), ", ".join("%d %s" % (v, m) for m, v in sorted(counts.items())), n_out))
+
+
+# A copied component with mode added but unwired gets an empty tree, so it
+# only switches over when mode actually carries data.
+if run and tree_branches(opt('mode', None)):
+    run_modes(document_tolerance())
+elif run:
     _tol = document_tolerance()
     _single = bool(opt('single', True))
 

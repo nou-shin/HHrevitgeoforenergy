@@ -5,31 +5,29 @@ import re
 import Rhino
 import Rhino.Geometry as rg
 
+# Exports the geometry baked by CFG_Bake, read straight from the Rhino
+# document rather than from Grasshopper wires:
+#
+#     HH_ENERGY::Massing    -> rooms      (closed Breps, one per room)
+#     HH_ENERGY::Apertures  -> apertures  (flat window geometry)
+#     HH_ENERGY::Shades     -> shades     (curved faces are OK - see the
+#                                          Shades section below)
+#
+# Each object's Rhino name is its identifier (CFG_Bake names them from the
+# zone names, or <Prefix>_<n>). Unnamed objects, e.g. drawn on the layer by
+# hand, fall back to <Prefix>_<n>. Every object on the layer is exported,
+# hidden and locked ones included, so the layer is exactly what is sent.
+#
 # Inputs:
-# _rooms        - list of closed Brep, one per room volume
-# _apertures    - list of Brep (flat window geometry)
-# _shades       - list of Brep (roof solids; curved faces are OK -
-#                 see the Shades section below, no facetize step
-#                 required before this for shades specifically)
-# _room_ids     - list of str, optional
-# _aperture_ids - list of str, optional
-# _shade_ids    - list of str, optional
 # _silhouette   - Curve(s), optional - building footprint outline(s) for the web
 #                 map's location/north widget (plan view, model units). Accepts
 #                 one or more curves (set the input to List access for multiple
 #                 buildings); they stay linked as one group on the map.
 # _run             - bool
 # doc              - Revit document (for deriving save path)
-# fallback_folder  - (optional) folder path to use when the document
-#                     has no usable local path, e.g. a model opened
-#                     from Autodesk Construction Cloud.
 # Output:
 # out - status message
 
-try:
-    fallback_folder
-except NameError:
-    fallback_folder = None
 
 try:
     _silhouette
@@ -38,25 +36,55 @@ except NameError:
 
 TOL = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
 
+# Same layer paths as CFG_Bake.
+LAYERS = {
+    'rooms':     ("HH_ENERGY::Massing",   "Room"),
+    'apertures': ("HH_ENERGY::Apertures", "Aperture"),
+    'shades':    ("HH_ENERGY::Shades",    "Shade"),
+}
 
-def resolve_project_folder(doc, fallback_folder):
+
+def stored_folder(doc):
     """
-    Directory + base filename used for this file's companion JSON.
-    fallback_folder wins whenever it is set, even if the document
-    also has a local path - an explicit folder is a deliberate
-    choice to keep everything in one place. Falls back to the
-    document's own saved location only when fallback_folder is
-    empty. Every script that reads or writes a companion JSON uses
-    an identical copy of this function so they all resolve to the
-    same folder.
+    Save folder chosen with the HH Energy pyRevit plugin (Zone Plans or
+    Setup All), kept in the model's extensible storage on Project
+    Information, or None. The GUID and field name must match
+    lib/hh_energy_settings.py in the plugin.
     """
-    folder = (fallback_folder or "").strip().strip('"')
+    try:
+        import clr
+        clr.AddReference('RevitAPI')
+        from Autodesk.Revit.DB.ExtensibleStorage import Schema
+        from System import Guid, String
+        schema = Schema.Lookup(Guid("7be241c8-c630-4c0e-8e9a-1c8f71215fd4"))
+        if schema is None:
+            return None
+        entity = doc.ProjectInformation.GetEntity(schema)
+        if entity is None or not entity.IsValid():
+            return None
+        return entity.Get[String]("SaveFolder") or None
+    except Exception as err:
+        # Said out loud: a silent miss would send this script to a
+        # different folder than the plugin writes to.
+        print("Could not read the HH Energy save folder from the model: {}".format(err))
+        return None
+
+
+def resolve_project_folder(doc):
+    """
+    Directory + base filename used for this file's companion JSON: the
+    folder stored in the model by the HH Energy plugin (Zone Plans or Setup
+    All), else the document's own saved location. MASS_ExtrudeReader and
+    CFG_Export use an identical copy of this function (and stored_folder),
+    and the plugin resolves the folder the same way, so they all agree.
+    """
+    folder = (stored_folder(doc) or "").strip()
     if folder:
         if os.path.isdir(folder):
             base_name = os.path.splitext(doc.Title)[0]
             return folder, base_name, None
         return None, None, (
-            "fallback_folder does not exist: {}".format(folder))
+            "Save folder does not exist: {}".format(folder))
 
     doc_path = doc.PathName
     if doc_path and os.path.isdir(os.path.dirname(doc_path)):
@@ -66,9 +94,8 @@ def resolve_project_folder(doc, fallback_folder):
 
     return None, None, (
         "Document has no local path (likely a cloud model) and no "
-        "usable fallback_folder was given. Either save the Revit "
-        "file locally, or connect a valid folder path to "
-        "fallback_folder.")
+        "save folder is set. Pick one with the HH Energy plugin's Zone "
+        "Plans button, or save the Revit file locally.")
 
 
 def sanitize_id(s):
@@ -80,10 +107,32 @@ def sanitize_id(s):
     return re.sub(r'[^A-Za-z0-9_\-]', '_', s)
 
 
-def item_id(ids, i, prefix):
-    """Sanitized id for item i: the supplied id if there is one, else prefix_i."""
-    return sanitize_id(ids[i] if ids and i < len(ids)
-                       else "{}_{}".format(prefix, i))
+def read_layer(rdoc, key):
+    """[(id, Brep or None)] for every object on one HH_ENERGY layer, in
+    document order. Ids are sanitized object names, made unique: a repeated
+    name gets _2, _3, ... with a warning, since Honeybee rejects duplicate
+    identifiers. Returns None if the layer does not exist."""
+    layer_path, prefix = LAYERS[key]
+    layer_idx = rdoc.Layers.FindByFullPath(layer_path, -1)
+    if layer_idx < 0:
+        return None
+    settings = Rhino.DocObjects.ObjectEnumeratorSettings()
+    settings.LayerIndexFilter = layer_idx
+    settings.HiddenObjects = True
+    settings.LockedObjects = True
+    out = []
+    seen = {}
+    for n, obj in enumerate(rdoc.Objects.GetObjectList(settings)):
+        name = (obj.Attributes.Name or "").strip()
+        base = sanitize_id(name or "{}_{}".format(prefix, n))
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        oid = base if count == 1 else "{}_{}".format(base, count)
+        if count > 1:
+            print("WARNING: {} name '{}' used more than once, exported as "
+                  "{}".format(prefix, base, oid))
+        out.append((oid, as_brep(obj.Geometry)))
+    return out
 
 
 def is_planar_face(brep_face, tol=0.01):
@@ -146,8 +195,10 @@ def curve_to_xy(curve):
 
 
 def as_brep(obj):
-    """Surface -> Brep; anything that isn't a Brep -> None."""
-    if isinstance(obj, rg.Surface):
+    """Extrusion / Surface -> Brep; anything that isn't a Brep -> None."""
+    if isinstance(obj, rg.Extrusion):
+        obj = obj.ToBrep(True)
+    elif isinstance(obj, rg.Surface):
         obj = obj.ToBrep()
     return obj if isinstance(obj, rg.Brep) else None
 
@@ -201,19 +252,29 @@ def brep_to_face_dicts(brep, base_id):
 
 out = "Set _run to True to export."
 
-if _run and _rooms:
-    save_dir, doc_name, path_error = resolve_project_folder(
-        doc, fallback_folder)
+if _run:
+    rdoc = Rhino.RhinoDoc.ActiveDoc
+    layer_items = dict((k, read_layer(rdoc, k)) for k in LAYERS)
+    save_dir, doc_name, path_error = resolve_project_folder(doc)
     if path_error:
         out = "Error: {}".format(path_error)
+    elif not layer_items['rooms']:
+        out = ("Error: nothing on {} - bake the massing with CFG_Bake "
+               "first.".format(LAYERS['rooms'][0]))
     else:
+        for k in ('apertures', 'shades'):
+            if layer_items[k] is None:
+                print("{} layer not found, exporting no {}".format(
+                    LAYERS[k][0], k))
         save_path = os.path.join(
             save_dir, "{}_geometry_export.json".format(doc_name))
 
         # ── Rooms ─────────────────────────────────────────────────
         rooms_out = []
-        for i, brep in enumerate(_rooms):
-            room_id = item_id(_room_ids, i, "Room")
+        for room_id, brep in layer_items['rooms']:
+            if brep is None:
+                print("Room {}: not a valid Brep, skipping".format(room_id))
+                continue
             face_dicts = brep_to_face_dicts(brep, room_id)
             if not face_dicts:
                 print("Room {}: no valid faces, skipping".format(room_id))
@@ -225,9 +286,7 @@ if _run and _rooms:
         # Written as flat {"identifier", "vertices"} objects,
         # not nested in a faces list like rooms.
         apertures_out = []
-        for i, obj in enumerate(_apertures or []):
-            apt_id = item_id(_aperture_ids, i, "Aperture")
-            brep = as_brep(obj)
+        for apt_id, brep in layer_items['apertures'] or []:
             if brep is None:
                 print("Aperture {}: not a valid Brep, skipping".format(apt_id))
                 continue
@@ -264,9 +323,7 @@ if _run and _rooms:
         # approximates the boundary as modeled, it doesn't force a
         # specific vertex count.
         shades_out = []
-        for i, obj in enumerate(_shades or []):
-            shd_base_id = item_id(_shade_ids, i, "Shade")
-            brep = as_brep(obj)
+        for shd_base_id, brep in layer_items['shades'] or []:
             if brep is None:
                 print("Shade {}: not a valid Brep, skipping".format(shd_base_id))
                 continue

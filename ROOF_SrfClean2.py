@@ -2,8 +2,9 @@
 """
 ROOF_SrfClean2 (EZ_TrimCoveredShades)
 -------------------------------------
-Delete the portions of roof shade geometry that sit directly on top of zone
-massing, keeping only genuine overhangs.
+Delete the portions of roof shade geometry that coincide with a face of zone
+massing, so the same patch of roof is not modelled twice (once as the zone's
+roof surface, once as a shade).
 
 Rhino 8 Grasshopper Python 3 component.
 
@@ -11,47 +12,70 @@ COMPONENT SETUP
     Input   S     Brep   Access = LIST   roof shade surfaces
     Input   M     Brep   Access = LIST   final massing of roof-attached zones
     Input   run   bool   Access = ITEM
+    Input   d     float  Access = ITEM   (optional) how far a massing face may
+                                         sit off the roof plane and still count
+                                         as touching it, model units. Default
+                                         is 10x document tolerance.
 
-    Output  A     kept shade geometry (overhangs)
+    Output  A     kept shade geometry
     Output  B     deleted pieces (bake to inspect)
     Output  L     log
 
 METHOD
-    1. Split each shade against the massing solids. Splitting an open surface
-       with a solid is better behaved than a solid-solid difference, so this is
-       the primary path.
-    2. If a shade comes back unsplit but its bounding box overlaps the massing,
-       the coincident top face probably defeated the intersection. Fall back to
-       cutting with VERTICAL surfaces built from the massing's plan section:
-       a vertical surface crosses a sloped roof transversally, so there is no
-       coincidence anywhere in that intersection.
-    3. Classify each piece by dropping a test point slightly BELOW a point on
-       the piece and asking whether it lands inside any massing solid.
-         inside  -> the zone was brought up to the roof here -> delete
-         outside -> nothing beneath it -> overhang -> keep
-    4. Rejoin and coplanar-merge the kept pieces of each shade so trimming does
+    Everything is done face to face, in the plane of each roof face. No solid
+    splitting and no point-in-solid tests.
+
+    1. Gate by massing-solid bbox, then by face normal and face bbox. Boundary
+       loops (outer + holes) are only built for faces that pass, and cached.
+    2. For each planar shade face, find the massing faces that are coplanar
+       with it: parallel normal (either sign), every outer-loop vertex within
+       d of the shade plane, overlapping bbox. A shade face with no such face
+       is passed through untouched - this is the fast path for most faces.
+    3. Project the candidates' loops onto the shade plane and split the shade
+       face with them. Splitting a planar face with curves lying in its own
+       plane is a 2D operation, so there is no coincidence problem.
+    4. Classify each piece by a point strictly inside it, tested for 2D
+       containment against the candidate regions in the shade plane.
+         inside a massing face  -> roof surface already there -> delete
+         outside all of them    -> keep
+    5. Verify before deleting anything:
+         - piece areas add up to the original face area
+         - no candidate boundary passes through the interior of a piece
+           (otherwise the split failed and a piece straddles the edge)
+         - deleted pieces have no boundary point outside every candidate,
+           kept pieces have no boundary point inside any candidate
+       If any check fails, the original face is kept whole and the failure
+       is logged. A face is never cut on an unverified split.
+       Slivers narrower than 10 x tol left by the split are always deleted;
+       kept, each would be an isolated extra shade. The width is not tied to
+       d, so raising d never eats into a genuine narrow overhang.
+    6. Rejoin and coplanar-merge the kept faces of each shade so trimming does
        not inflate the face count.
 
-WHY THE POINT IS DROPPED RATHER THAN TESTED DIRECTLY
-    A coplanar piece's own centroid lies exactly ON the massing surface, where
-    IsPointInside is a coin flip: strictlyIn=True says outside, False says
-    inside, and neither is wrong. Decided per piece, that scatters kept and
-    deleted pieces across what should be a uniform region. Dropping the point
-    clear of the surface first turns the question into one with real clearance
-    on both sides.
+SCOPE
+    Only roof that touches a massing face is removed. Roof that passes
+    through the interior of a zone without touching any of its faces is
+    left alone. Non-planar shade faces are passed through and logged;
+    ROOF_SrfClean facetizes curved roofs upstream.
 """
+
+import math
 
 import Rhino
 import Rhino.Geometry as rg
+from System.Collections.Generic import List
 
 # --------------------------------------------------------------------------
 # CONFIG
 # --------------------------------------------------------------------------
 
-DROP_FACTOR = 50.0        # test point drop below the surface, * doc tolerance
-DROP_MIN = 0.005          # absolute floor on that drop, model units
-BBOX_PAD_FACTOR = 10.0    # bbox padding when matching shades to massing
-CUTTER_OVERSHOOT = 2.0    # vertical cutter extension beyond the shade, * height
+COPLANAR_FACTOR = 10.0    # default d, * doc tolerance
+ANGLE_TOL_DEG = 1.0       # max angle between shade and massing face normals
+CONTAIN_FACTOR = 2.0      # 2D containment tolerance, * doc tolerance
+SLIVER_FACTOR = 10.0      # pieces narrower than this * tol are slivers
+AREA_REL_TOL = 1e-4       # allowed relative area loss across a split
+EDGE_SAMPLES = 8          # samples per boundary segment during verification
+INTERIOR_TRIES = 5        # mesh triangles tried when picking an interior point
 
 
 def document_tolerance():
@@ -80,132 +104,303 @@ def as_brep(obj):
     return None
 
 
-def boxes_overlap(a, b, pad):
-    if a is None or b is None or not a.IsValid or not b.IsValid:
-        return False
-    if a.Max.X + pad < b.Min.X or b.Max.X + pad < a.Min.X:
-        return False
-    if a.Max.Y + pad < b.Min.Y or b.Max.Y + pad < a.Min.Y:
-        return False
-    if a.Max.Z + pad < b.Min.Z or b.Max.Z + pad < a.Min.Z:
-        return False
-    return True
+def opt(name, default):
+    """Value of an optional component input, or default when the input is
+    missing or not connected."""
+    v = globals().get(name, None)
+    return default if v is None else v
 
 
-def point_on_brep(b):
-    """A point that genuinely lies on the piece. The area centroid can fall
-    outside a concave piece, so it is pulled back onto the surface."""
+def fast_area(b):
+    if b is None:
+        return 0.0
     try:
-        amp = rg.AreaMassProperties.Compute(b)
-        cen = amp.Centroid if amp else b.GetBoundingBox(True).Center
+        return abs(b.GetArea())
     except Exception:
-        cen = b.GetBoundingBox(True).Center
+        return 0.0
+
+
+def face_plane(face, tol):
     try:
-        cp = b.ClosestPoint(cen)
-        if cp is not None:
-            return cp
+        ok, pl = face.TryGetPlane(tol)
     except Exception:
-        pass
-    return cen
+        return None
+    return pl if ok else None
+
+
+def face_loops(face):
+    """(outer, [inner, ...]) boundary curves of a face, or (None, [])."""
+    outer = None
+    inners = []
+    for loop in face.Loops:
+        try:
+            crv = loop.To3dCurve()
+        except Exception:
+            crv = None
+        if crv is None or not crv.IsClosed:
+            continue
+        if loop.LoopType == rg.BrepLoopType.Outer:
+            outer = crv
+        elif loop.LoopType == rg.BrepLoopType.Inner:
+            inners.append(crv)
+    return outer, inners
+
+
+def sample_curve(crv):
+    """Segment end points plus EDGE_SAMPLES points along each segment."""
+    pts = []
+    try:
+        segs = crv.DuplicateSegments() or [crv]
+    except Exception:
+        segs = [crv]
+    for seg in segs:
+        dom = seg.Domain
+        for k in range(EDGE_SAMPLES + 1):
+            pts.append(seg.PointAt(dom.ParameterAt(k / float(EDGE_SAMPLES))))
+    return pts
+
+
+def project(crv, xform):
+    c = crv.DuplicateCurve()
+    c.Transform(xform)
+    return c
 
 
 # --------------------------------------------------------------------------
-# vertical cutters, fallback path
+# 2D regions in a shade plane
 # --------------------------------------------------------------------------
 
-def build_vertical_cutters(massing, z_low, z_high, tol):
-    """Plan section of each massing solid, extruded vertically. A vertical
-    surface meets a sloped roof face transversally, so the coincident top face
-    never enters the intersection."""
-    cutters = []
-    height = z_high - z_low
+IN, EDGE, OUT = 1, 0, -1
+
+
+def region_relation(pt, outer, inners, plane, tol):
+    """Where pt sits relative to the region bounded by outer minus inners."""
+    r = outer.Contains(pt, plane, tol)
+    if r == rg.PointContainment.Outside:
+        return OUT
+    if r != rg.PointContainment.Inside:
+        return EDGE
+    for h in inners:
+        r = h.Contains(pt, plane, tol)
+        if r == rg.PointContainment.Inside:
+            return OUT
+        if r != rg.PointContainment.Outside:
+            return EDGE
+    return IN
+
+
+def interior_points(piece):
+    """Centroids of the piece's largest mesh triangles. On a planar trimmed
+    face these lie strictly inside the face, unlike the area centroid, which
+    can fall outside a concave piece or on its boundary."""
+    try:
+        meshes = rg.Mesh.CreateFromBrep(piece, rg.MeshingParameters.FastRenderMesh)
+    except Exception:
+        meshes = None
+    tris = []
+    for m in meshes or []:
+        m.Faces.ConvertQuadsToTriangles()
+        v = m.Vertices
+        for f in m.Faces:
+            a = rg.Point3d(v[f.A])
+            b = rg.Point3d(v[f.B])
+            c = rg.Point3d(v[f.C])
+            area = rg.Vector3d.CrossProduct(b - a, c - a).Length
+            tris.append((area, rg.Point3d((a.X + b.X + c.X) / 3.0,
+                                          (a.Y + b.Y + c.Y) / 3.0,
+                                          (a.Z + b.Z + c.Z) / 3.0)))
+    tris.sort(key=lambda t: -t[0])
+    return [p for _, p in tris[:INTERIOR_TRIES]]
+
+
+# --------------------------------------------------------------------------
+# massing faces
+# --------------------------------------------------------------------------
+
+def box_tuple(bb):
+    return (bb.Min.X, bb.Min.Y, bb.Min.Z, bb.Max.X, bb.Max.Y, bb.Max.Z)
+
+
+def tuples_overlap(a, b, pad):
+    return (a[3] + pad >= b[0] and b[3] + pad >= a[0] and
+            a[4] + pad >= b[1] and b[4] + pad >= a[1] and
+            a[5] + pad >= b[2] and b[5] + pad >= a[2])
+
+
+def collect_massing(massing):
+    """Per solid: bbox as floats, faces filled in on first use."""
+    out = []
     for m in massing:
         bb = m.GetBoundingBox(True)
-        if not bb.IsValid:
-            continue
-        z_mid = (bb.Min.Z + bb.Max.Z) * 0.5
-        plane = rg.Plane(rg.Point3d(0, 0, z_mid), rg.Vector3d.ZAxis)
+        if bb.IsValid:
+            out.append({"brep": m, "box": box_tuple(bb), "faces": None})
+    return out
+
+
+def solid_faces(ms, tol):
+    """Planar faces of one massing solid, with normal and bbox as floats so
+    the candidate filters run in plain Python. Loops are built later, only
+    for faces that pass those filters."""
+    if ms["faces"] is None:
+        faces = []
+        for face in ms["brep"].Faces:
+            pl = face_plane(face, tol)
+            if pl is None:
+                continue
+            n = pl.Normal
+            faces.append({"face": face, "normal": (n.X, n.Y, n.Z),
+                          "box": box_tuple(face.GetBoundingBox(True)),
+                          "outer": None})
+        ms["faces"] = faces
+    return ms["faces"]
+
+
+def face_detail(mf):
+    """Loops and outer-loop vertices of a massing face, cached. Returns False
+    if the face has no usable outer loop."""
+    if mf["outer"] is None:
+        outer, inners = face_loops(mf["face"])
+        if outer is None:
+            mf["outer"] = False
+            return False
         try:
-            sections = rg.Brep.CreateContourCurves(m, plane)
+            segs = outer.DuplicateSegments() or [outer]
         except Exception:
-            sections = None
-        if not sections:
+            segs = [outer]
+        mf["outer"] = outer
+        mf["inners"] = inners
+        mf["verts"] = [c.PointAtStart for c in segs]
+    return mf["outer"] is not False
+
+
+def find_candidates(plane, sbox, mass, cos_tol, dist, tol):
+    n = plane.Normal
+    nx, ny, nz = n.X, n.Y, n.Z
+    pad = dist + tol
+    hits = []
+    for ms in mass:
+        if not tuples_overlap(sbox, ms["box"], pad):
             continue
-
-        joined = rg.Curve.JoinCurves(list(sections), tol * 2.0)
-        for crv in (joined or sections):
-            if crv is None:
+        for mf in solid_faces(ms, tol):
+            mn = mf["normal"]
+            if abs(nx * mn[0] + ny * mn[1] + nz * mn[2]) < cos_tol:
                 continue
-            base = crv.DuplicateCurve()
-            base.Translate(rg.Vector3d(0, 0, z_low - z_mid))
-            try:
-                ext = rg.Surface.CreateExtrusion(
-                    base, rg.Vector3d(0, 0, height))
-                if ext is not None:
-                    cb = ext.ToBrep()
-                    if cb is not None:
-                        cutters.append(cb)
-            except Exception:
+            if not tuples_overlap(sbox, mf["box"], pad):
                 continue
-    return cutters
+            if not face_detail(mf):
+                continue
+            if any(abs(plane.DistanceTo(p)) > dist for p in mf["verts"]):
+                continue
+            hits.append(mf)
+    return hits
 
 
 # --------------------------------------------------------------------------
-# splitting and classification
+# per shade face
 # --------------------------------------------------------------------------
 
-def shade_split(brep, cutter, tol):
+def split_face(fb, curves, tol):
+    """Pieces of the single-face brep fb split by curves in its plane."""
+    arr = List[rg.Curve]()
+    for c in curves:
+        arr.Add(c)
     try:
-        res = brep.Split(cutter, tol)
+        res = fb.Faces[0].Split(arr, tol)
     except Exception:
-        return None
-    if res is None:
-        return None
-    out = [p for p in res if p is not None]
-    return out if out else None
+        res = None
+    if res is None or res.Faces.Count == 0:
+        return [fb]
+    return [res.Faces[i].DuplicateFace(False) for i in range(res.Faces.Count)]
 
 
-def split_by(shade, cutters, tol):
-    """Split sequentially, accumulating pieces. Returns None if nothing cut."""
-    pieces = [shade]
-    any_cut = False
-    for cutter in cutters:
-        cb = cutter.GetBoundingBox(True)
-        next_pieces = []
-        for p in pieces:
-            if not boxes_overlap(p.GetBoundingBox(True), cb, tol * BBOX_PAD_FACTOR):
-                next_pieces.append(p)
-                continue
-            res = shade_split(p, cutter, tol)
-            if res and len(res) > 1:
-                next_pieces.extend(res)
-                any_cut = True
-            else:
-                next_pieces.append(p)
-        pieces = next_pieces
-    return pieces if any_cut else None
+def piece_regions(piece):
+    out = []
+    for face in piece.Faces:
+        outer, inners = face_loops(face)
+        if outer is not None:
+            out.append((outer, inners))
+    return out
 
 
-def is_covered(piece, massing, mass_boxes, drop, tol):
-    """True when the piece sits directly on massing and should be deleted."""
-    pt = point_on_brep(piece)
-    test = rg.Point3d(pt.X, pt.Y, pt.Z - drop)
-    for i, m in enumerate(massing):
-        bb = mass_boxes[i]
-        if not bb.IsValid:
+def trim_face(fb, plane, cands, tol, ctol, sliver_w):
+    """Split one planar shade face by coplanar massing faces and classify.
+    Returns (kept, deleted, error). On error both lists are None and the
+    caller keeps the face whole."""
+    xform = rg.Transform.PlanarProjection(plane)
+    regions = []
+    cutters = []
+    for mf in cands:
+        o = project(mf["outer"], xform)
+        hs = [project(h, xform) for h in mf["inners"]]
+        regions.append((o, hs))
+        cutters.append(o)
+        cutters.extend(hs)
+
+    pieces = split_face(fb, cutters, tol)
+
+    # area must survive the split
+    a0 = fast_area(fb)
+    a1 = sum(fast_area(p) for p in pieces)
+    if abs(a1 - a0) > max(a0 * AREA_REL_TOL, tol * tol):
+        return None, None, "split lost area (%.4f of %.4f)" % (a1, a0)
+
+    infos = []
+    for p in pieces:
+        area = fast_area(p)
+        perim = sum(e.GetLength() for e in p.Edges)
+        sliver = (len(pieces) > 1 and perim > 0 and
+                  (2.0 * area / perim) < sliver_w)
+        bb = p.GetBoundingBox(True)
+        bb.Inflate(ctol)
+        infos.append({"brep": p, "sliver": sliver, "bbox": bb,
+                      "regions": piece_regions(p)})
+
+    # no candidate boundary may pass through a piece's interior
+    for o, hs in regions:
+        for crv in [o] + hs:
+            for pt in sample_curve(crv):
+                for info in infos:
+                    if info["sliver"] or not info["bbox"].Contains(pt):
+                        continue
+                    for po, phs in info["regions"]:
+                        if region_relation(pt, po, phs, plane, ctol) == IN:
+                            return None, None, "massing edge crosses a piece"
+
+    kept = []
+    deleted = []
+    for info in infos:
+        p = info["brep"]
+        if info["sliver"]:
+            # A strip below modelling resolution, typically left along a
+            # flush eave or gable. Kept, it would be an isolated extra shade.
+            deleted.append(p)
             continue
-        if test.X < bb.Min.X - tol or test.X > bb.Max.X + tol:
-            continue
-        if test.Y < bb.Min.Y - tol or test.Y > bb.Max.Y + tol:
-            continue
-        if test.Z < bb.Min.Z - tol or test.Z > bb.Max.Z + tol:
-            continue
-        try:
-            if m.IsPointInside(test, tol, False):
-                return True
-        except Exception:
-            continue
-    return False
+        covered = None
+        for pt in interior_points(p):
+            rels = [region_relation(pt, o, hs, plane, ctol) for o, hs in regions]
+            if IN in rels:
+                covered = True
+                break
+            if EDGE not in rels:
+                covered = False
+                break
+        if covered is None:
+            return None, None, "piece could not be classified"
+
+        for e in p.Edges:
+            for pt in sample_curve(e):
+                rels = [region_relation(pt, o, hs, plane, ctol)
+                        for o, hs in regions]
+                if covered and all(r == OUT for r in rels):
+                    return None, None, "deleted piece leaves its massing face"
+                if not covered and IN in rels:
+                    return None, None, "kept piece overlaps a massing face"
+
+        (deleted if covered else kept).append(p)
+
+    if not deleted:
+        return [fb], [], None       # nothing to remove, keep the face unsplit
+    return kept, deleted, None
 
 
 # --------------------------------------------------------------------------
@@ -218,83 +413,73 @@ L = []
 
 if run and S and M:
     TOL = document_tolerance()
-    DROP = max(TOL * DROP_FACTOR, DROP_MIN)
+    DIST = float(opt("d", TOL * COPLANAR_FACTOR))
+    CTOL = TOL * CONTAIN_FACTOR
+    COS_TOL = math.cos(math.radians(ANGLE_TOL_DEG))
 
     shades = [b for b in (as_brep(s) for s in S) if b is not None]
     massing = [b for b in (as_brep(m) for m in M) if b is not None]
-    mass_boxes = [m.GetBoundingBox(True) for m in massing]
+    SLIVER_W = SLIVER_FACTOR * TOL
+    mass = collect_massing(massing)
 
-    L.append("shades in: %d, massing solids: %d, drop: %.4f"
-             % (len(shades), len(massing), DROP))
+    L.append("shades in: %d, massing solids: %d, d: %.4f"
+             % (len(shades), len(massing), DIST))
 
-    # Vertical cutters are built lazily, only if a shade resists splitting.
-    cutters = [None]
-
-    def get_cutters():
-        if cutters[0] is None:
-            z_low = min(bb.Min.Z for bb in mass_boxes) - 1.0
-            z_high = max(bb.Max.Z for bb in mass_boxes)
-            for s in shades:
-                sb = s.GetBoundingBox(True)
-                if sb.IsValid:
-                    z_high = max(z_high, sb.Max.Z)
-            span = (z_high - z_low) * CUTTER_OVERSHOOT
-            cutters[0] = build_vertical_cutters(
-                massing, z_low, z_low + span, TOL)
-            L.append("built %d vertical cutter(s)" % len(cutters[0]))
-        return cutters[0]
-
-    n_untouched = 0
-    n_fallback = 0
-    n_whole_deleted = 0
+    n_faces = 0
+    n_clear = 0
     n_trimmed = 0
+    n_removed = 0
+    n_nonplanar = 0
+    failures = []
 
     for si, shade in enumerate(shades):
-        sb = shade.GetBoundingBox(True)
+        faces_out = []
+        changed = False
+        for fi in range(shade.Faces.Count):
+            n_faces += 1
+            face = shade.Faces[fi]
+            fb = face.DuplicateFace(False)
+            plane = face_plane(face, TOL)
+            if plane is None:
+                n_nonplanar += 1
+                faces_out.append(fb)
+                continue
 
-        near = [i for i in range(len(massing))
-                if boxes_overlap(sb, mass_boxes[i], TOL * BBOX_PAD_FACTOR)]
-        if not near:
-            A.append(shade)          # nowhere near any zone, keep as is
-            n_untouched += 1
+            cands = find_candidates(plane, box_tuple(fb.GetBoundingBox(True)),
+                                    mass, COS_TOL, DIST, TOL)
+            if not cands:
+                n_clear += 1
+                faces_out.append(fb)
+                continue
+
+            kept, deleted, err = trim_face(fb, plane, cands, TOL, CTOL,
+                                           SLIVER_W)
+            if err:
+                failures.append("shade %d face %d: %s - kept whole"
+                                % (si, fi, err))
+                faces_out.append(fb)
+                continue
+
+            if deleted:
+                changed = True
+                B.extend(deleted)
+                if kept:
+                    n_trimmed += 1
+                else:
+                    n_removed += 1
+            faces_out.extend(kept)
+
+        if not changed:
+            A.append(shade)          # untouched, pass the original through
+            continue
+        if not faces_out:
             continue
 
-        pieces = split_by(shade, [massing[i] for i in near], TOL)
-
-        if pieces is None:
-            # Unsplit despite overlapping massing: likely the coincident top
-            # face. Retry with vertical cutters, which avoid it entirely.
-            vc = get_cutters()
-            if vc:
-                pieces = split_by(shade, vc, TOL)
-                if pieces is not None:
-                    n_fallback += 1
-        if pieces is None:
-            pieces = [shade]
-
-        keep = []
-        for p in pieces:
-            if is_covered(p, massing, mass_boxes, DROP, TOL):
-                B.append(p)
-            else:
-                keep.append(p)
-
-        if not keep:
-            n_whole_deleted += 1
-            continue
-
-        if len(keep) < len(pieces):
-            n_trimmed += 1
-
-        if len(keep) == 1:
-            joined = keep
-        else:
-            try:
-                jb = rg.Brep.JoinBreps(keep, TOL)
-                joined = list(jb) if jb else keep
-            except Exception:
-                joined = keep
-
+        try:
+            jb = rg.Brep.JoinBreps(faces_out, TOL)
+            joined = list(jb) if jb else faces_out
+        except Exception:
+            joined = faces_out
         for j in joined:
             try:
                 j.MergeCoplanarFaces(TOL)
@@ -302,11 +487,19 @@ if run and S and M:
                 pass
             A.append(j)
 
-    L.append("kept %d, deleted %d piece(s)" % (len(A), len(B)))
-    L.append("%d shade(s) clear of massing, %d trimmed, %d removed entirely"
-             % (n_untouched, n_trimmed, n_whole_deleted))
-    if n_fallback:
-        L.append("%d shade(s) needed the vertical-cutter fallback" % n_fallback)
+    L.append("%d shade face(s): %d clear of massing, %d trimmed, "
+             "%d removed entirely" % (n_faces, n_clear, n_trimmed, n_removed))
+    L.append("kept %d shade(s), deleted %d piece(s)" % (len(A), len(B)))
+    if n_nonplanar:
+        L.append("%d non-planar shade face(s) passed through untouched"
+                 % n_nonplanar)
+    if failures:
+        L.append("WARNING %d face(s) failed verification and were kept whole:"
+                 % len(failures))
+        L.extend("  " + f for f in failures)
+    if not B and not failures:
+        L.append("no shade face touches a massing face - if zones do reach "
+                 "the roof, raise d")
 
     for line in L:
         print(line)
