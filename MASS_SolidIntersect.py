@@ -187,13 +187,35 @@ def get_all_faces_with_planes(brep, tol):
         outline = get_face_outline(face, tol)
         if outline is None:
             continue
+        projected = project_curve_to_plane(outline, plane)
         results.append({
             'idx': fi,
             'plane': plane,
             'outline': outline,
+            'projected': projected,
+            'bbox': projected.GetBoundingBox(True),
             'holes': get_face_holes(face)
         })
     return results
+
+
+def boxes_overlap(box_a, box_b, tol):
+    """False only when the boxes are apart by more than tol on some axis,
+    in which case the curves inside them cannot overlap either."""
+    return (box_a.Min.X <= box_b.Max.X + tol and box_b.Min.X <= box_a.Max.X + tol and
+            box_a.Min.Y <= box_b.Max.Y + tol and box_b.Min.Y <= box_a.Max.Y + tol and
+            box_a.Min.Z <= box_b.Max.Z + tol and box_b.Min.Z <= box_a.Max.Z + tol)
+
+
+# Face data only changes when a brep is split, so it is cached per brep
+# index and dropped whenever working[i] is replaced.
+face_cache = {}
+
+
+def faces_of(idx):
+    if idx not in face_cache:
+        face_cache[idx] = get_all_faces_with_planes(working[idx], tolerance)
+    return face_cache[idx]
 
 
 # ── Main: compare every face of every brep against every ──────────
@@ -215,12 +237,11 @@ for i in range(n):
         if i == j:
             continue
 
-        faces_i = get_all_faces_with_planes(working[i], tolerance)
-        faces_j = get_all_faces_with_planes(working[j], tolerance)
+        faces_i = faces_of(i)
+        faces_j = faces_of(j)
 
         for fi_data in faces_i:
             plane_i = fi_data['plane']
-            outline_i = fi_data['outline']
             idx_i = fi_data['idx']
 
             for fj_data in faces_j:
@@ -234,10 +255,16 @@ for i in range(n):
 
                 # Project both outlines to the same plane
                 # and check for overlap
-                proj_i = project_curve_to_plane(
-                    outline_i, plane_i)
+                proj_i = fi_data['projected']
                 proj_j = project_curve_to_plane(
                     outline_j, plane_i)
+
+                # Coplanar faces far apart (e.g. every floor on a
+                # level) skip the curve booleans below
+                if not boxes_overlap(fi_data['bbox'],
+                                     proj_j.GetBoundingBox(True),
+                                     tolerance):
+                    continue
 
                 # A face inside the other's hole only overlaps its outline
                 holes = [project_curve_to_plane(h, plane_i)
@@ -266,6 +293,7 @@ for i in range(n):
                     working[i] = rebuild_brep_replacing_face(
                         working[i], idx_i,
                         new_faces, tolerance)
+                    face_cache.pop(i, None)
                     print("  Face {} of brep {} split "
                           "into {} faces "
                           "(matched brep {} face {})".format(

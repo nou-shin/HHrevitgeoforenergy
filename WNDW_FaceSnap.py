@@ -353,11 +353,11 @@ def face_outline(rec):
     if len(uv) < 3:
         return None
 
-    pl_pts = [rg.Point3d(pu, pv, 0) for pu, pv in uv]
-    if pl_pts[0].DistanceTo(pl_pts[-1]) > 1e-9:
-        pl_pts.append(pl_pts[0])
+    poly = list(uv)
+    if math.hypot(poly[0][0] - poly[-1][0], poly[0][1] - poly[-1][1]) <= 1e-9:
+        poly.pop()
     return {
-        'crv': rg.PolylineCurve(pl_pts),
+        'poly': poly,
         'centroid': polygon_centroid(uv),
         'u_min': min(p[0] for p in uv), 'u_max': max(p[0] for p in uv),
         'v_min': min(p[1] for p in uv), 'v_max': max(p[1] for p in uv),
@@ -386,10 +386,37 @@ def rect_sample_pts(cu, cv, w, h, n_edge=3):
     return pts
 
 
+def near_edge(poly, x, y, tol):
+    n = len(poly)
+    for k in range(n):
+        x0, y0 = poly[k]
+        x1, y1 = poly[(k + 1) % n]
+        dx, dy = x1 - x0, y1 - y0
+        len2 = dx * dx + dy * dy
+        t = 0.0 if len2 < 1e-18 else max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / len2))
+        if math.hypot(x - (x0 + t * dx), y - (y0 + t * dy)) <= tol:
+            return True
+    return False
+
+
+def point_in_poly(poly, x, y, tol):
+    """Same answer as Curve.Contains(...) != Outside on the closed outline:
+    inside it, or within tol of its boundary. Plain Python, since this runs
+    thousands of times per window and each RhinoCommon call from Python 3
+    costs more than the test itself."""
+    inside = False
+    n = len(poly)
+    for k in range(n):
+        x0, y0 = poly[k]
+        x1, y1 = poly[(k + 1) % n]
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside or near_edge(poly, x, y, tol)
+
+
 def rect_inside(outline, cu, cv, w, h):
-    crv = outline['crv']
-    return all(crv.Contains(rg.Point3d(x, y, 0), rg.Plane.WorldXY, FIT_TOL)
-               != rg.PointContainment.Outside
+    poly = outline['poly']
+    return all(point_in_poly(poly, x, y, FIT_TOL)
                for x, y in rect_sample_pts(cu, cv, w, h))
 
 

@@ -6,60 +6,97 @@ import Rhino.Geometry as rg
 import Grasshopper as gh
 from System.Collections.Generic import List
 
-# Inputs:
-# doc             - Revit document
-# UNITLABEL       - unit label string (from CFG_Units)
-# fallback_folder - (optional) folder path to use when the document
-#                    has no usable local path, e.g. a model opened
-#                    from Autodesk Construction Cloud. Must match
-#                    the same input on MASS_ExtrudeWriter.
-# Output:
-# a - DataTree of extrusion vectors (matching curve structure)
-# b - DataTree of zone names
-# c - DataTree of zone level names
-# d - DataTree of boundary curves
-# e - DataTree of roof-constraint flags (bool, matching structure)
-# f - DataTree of attic-mode flags (int: 1 = Attached to zone below,
-#     0 = Detached / own zone)
-# g - DataTree of planar region Breps: the footprint WITH its holes (a floor
-#     plate around a courtyard). Extrude this instead of the curve in 'd' so
-#     the mass gets its courtyard walls; 'd' is the outer boundary only and is
-#     kept for anything that just needs the outline.
-# h - DataTree of to-roof flags (bool). True = the zone has no level top
-#     constraint: route it to the roof-search extrusion (extrude straight up
-#     to the roof geometry above its footprint). Its 'a' vector is zero and
-#     its 'e' flag is False, so it must NOT go through the plain Extrude.
+# Reads the zone constraints saved by Zone Heights (HH Energy plugin) or
+# MASS_ExtrudeWriter and does all the per-zone routing for the massing, so
+# the rest of the chunk is four components:
 #
-# NOTE ON FILE HANDLES AND EXCEPTION NAMES
-#   'a'-'h' are OUTPUT variables. Never open a file as 'f', catch an
-#   exception as 'e', or name a height 'h' in this script - it would
-#   overwrite (and in Python 3, delete) the output. File handles are 'fh',
-#   caught exceptions are named for what they are, heights are 'height'.
+#   roofs --Extrude(roof_drop)--+
+#                                +--Solid Intersection--> pieces
+#   probes ---------------------+
+#   zones + pieces + modes + names --MASS_AtticBoolean--> massing + names
+#
+# Every output is a tree on the zone's own path {view;zone}, so the outputs
+# line up branch for branch and nothing needs matching or culling by hand.
+#
+# Inputs (all Item access, no type hint):
+# doc             - Revit document
+# UNITLABEL       - unit label string (from CFG_Units), for the printout
+# probe           - (optional) how far the probes reach up and the roof is
+#                    extruded down, in model units. Default 50 ft. Must be
+#                    more than the tallest attic or To Roof zone.
+#
+# Outputs (no flatten / graft on any of them):
+# zones     - the extruded zone solid, footprint holes included. Empty
+#             branch for a To Roof zone: it has no level top, its whole
+#             mass comes from the roof intersection.
+# probes    - a solid reaching up `probe` from the top of an attic zone, or
+#             from the base of a To Roof zone. Solid Intersection with the
+#             roof extruded down by roof_drop leaves exactly the attic, or
+#             the To Roof mass. Empty branch for zones with neither.
+# names     - the zone name
+# modes     - what happens to the zone:
+#               "none"      no attic, the zone is its extrusion
+#               "attached"  attic joins the zone below as one zone
+#               "detached"  attic pieces become their own zones,
+#                           "<zone> Attic 1", "<zone> Attic 2", ...
+#               "to_roof"   the zone is its roof intersection
+# roof_drop - vector (0, 0, -probe): wire it into the Extrude that pushes
+#             the roof geometry down, so roof and probes always agree.
+#
+# NOTE ON NAMES
+#   The outputs above are script variables. Never reuse one for something
+#   else in this script - a file handle called 'names' would replace the
+#   output. File handles are 'fh', the JSON lists are 'saved_*'.
+
+PROBE_FEET = 50.0  # default probe length, in feet
 
 try:
-    fallback_folder
+    probe
 except NameError:
-    fallback_folder = None
+    probe = None
 
 
-def resolve_project_folder(doc, fallback_folder):
+def stored_folder(doc):
     """
-    Directory + base filename used for this file's companion JSON.
-    fallback_folder wins whenever it is set, even if the document
-    also has a local path - an explicit folder is a deliberate
-    choice to keep everything in one place. Falls back to the
-    document's own saved location only when fallback_folder is
-    empty. Every script that reads or writes a companion JSON uses
-    an identical copy of this function so they all resolve to the
-    same folder.
+    Save folder chosen with the HH Energy pyRevit plugin (Zone Plans or
+    Setup All), kept in the model's extensible storage on Project
+    Information, or None. The GUID and field name must match
+    lib/hh_energy_settings.py in the plugin.
     """
-    folder = (fallback_folder or "").strip().strip('"')
+    try:
+        import clr
+        clr.AddReference('RevitAPI')
+        from Autodesk.Revit.DB.ExtensibleStorage import Schema
+        from System import Guid, String
+        schema = Schema.Lookup(Guid("7be241c8-c630-4c0e-8e9a-1c8f71215fd4"))
+        if schema is None:
+            return None
+        entity = doc.ProjectInformation.GetEntity(schema)
+        if entity is None or not entity.IsValid():
+            return None
+        return entity.Get[String]("SaveFolder") or None
+    except Exception as err:
+        # Said out loud: a silent miss would send this script to a
+        # different folder than the plugin writes to.
+        print("Could not read the HH Energy save folder from the model: {}".format(err))
+        return None
+
+
+def resolve_project_folder(doc):
+    """
+    Directory + base filename used for this file's companion JSON: the
+    folder stored in the model by the HH Energy plugin (Zone Plans or Setup
+    All), else the document's own saved location. MASS_ExtrudeReader and
+    CFG_Export use an identical copy of this function (and stored_folder),
+    and the plugin resolves the folder the same way, so they all agree.
+    """
+    folder = (stored_folder(doc) or "").strip()
     if folder:
         if os.path.isdir(folder):
             base_name = os.path.splitext(doc.Title)[0]
             return folder, base_name, None
         return None, None, (
-            "fallback_folder does not exist: {}".format(folder))
+            "Save folder does not exist: {}".format(folder))
 
     doc_path = doc.PathName
     if doc_path and os.path.isdir(os.path.dirname(doc_path)):
@@ -69,9 +106,11 @@ def resolve_project_folder(doc, fallback_folder):
 
     return None, None, (
         "Document has no local path (likely a cloud model) and no "
-        "usable fallback_folder was given. Either save the Revit "
-        "file locally, or connect a valid folder path to "
-        "fallback_folder.")
+        "save folder is set. Pick one with the HH Energy plugin's Zone "
+        "Plans button, or save the Revit file locally.")
+
+
+NONE, ATTACHED, DETACHED, TO_ROOF = "none", "attached", "detached", "to_roof"
 
 
 def parse_path(path_str, fallback_index):
@@ -94,6 +133,39 @@ def attic_mode_flag(cond_raw):
     return 1 if str(cond_raw).strip().lower() in ("attached", "conditioned") else 0
 
 
+def zone_mode(roof_flag, attic_raw, to_roof):
+    """One of NONE / ATTACHED / DETACHED / TO_ROOF. To Roof wins: such a zone
+    never gets an attic (the writer already clears its roof flag)."""
+    if to_roof:
+        return TO_ROOF
+    if not roof_flag:
+        return NONE
+    return ATTACHED if attic_mode_flag(attic_raw) else DETACHED
+
+
+def describe(mode, height):
+    """Printout text for one zone."""
+    if mode == TO_ROOF:
+        return "to roof"
+    top = "{:.2f}{}".format(height, UNITLABEL)
+    if mode == NONE:
+        return top
+    return "{}, attic {}".format(top, mode)
+
+
+def saved(values, i, default):
+    """values[i], or default for saves made before that list existed."""
+    return values[i] if i < len(values) else default
+
+
+def feet_to_model():
+    """Feet -> Rhino model units, matching CFG_Units."""
+    units = Rhino.RhinoDoc.ActiveDoc.ModelUnitSystem
+    us = Rhino.UnitSystem
+    return {us.Meters: 0.3048, us.Feet: 1.0, us.Millimeters: 304.8,
+            us.Centimeters: 30.48, us.Inches: 12.0}.get(units, 0.3048)
+
+
 def rebuild_curve(pts, zone_index):
     """PolylineCurve from saved [[x, y, z], ...] vertices, or None."""
     if not pts:
@@ -109,12 +181,11 @@ def rebuild_curve(pts, zone_index):
     return None
 
 
-def rebuild_region(outer, hole_pts_list, zone_index):
+def rebuild_region(outer, hole_pts_list, zone_index, tol):
     """Planar Brep of the outer curve minus its holes, or None. Falls back
     to the outer boundary alone (with a warning) if the holes won't trim."""
     if outer is None or not outer.IsClosed:
         return None
-    tol = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
     holes = [hc for hc in (rebuild_curve(pts, zone_index)
                            for pts in hole_pts_list or []) if hc is not None]
     loops = List[rg.Curve]()
@@ -135,16 +206,39 @@ def rebuild_region(outer, hole_pts_list, zone_index):
     return solo[0] if solo else None
 
 
-a = gh.DataTree[object]()
-b = gh.DataTree[object]()
-c = gh.DataTree[object]()
-d = gh.DataTree[object]()
-e = gh.DataTree[object]()
-f = gh.DataTree[object]()
-g = gh.DataTree[object]()
-h = gh.DataTree[object]()
+def extrude_up(region, base_z, height, tol):
+    """Closed solid: the planar region moved to base_z and extruded straight
+    up by height, courtyard holes included. None if it fails."""
+    if region is None or height <= tol:
+        return None
+    face_brep = region.DuplicateBrep()
+    face_z = face_brep.GetBoundingBox(True).Min.Z
+    if abs(base_z - face_z) > tol:
+        face_brep.Translate(rg.Vector3d(0, 0, base_z - face_z))
+    centre = face_brep.GetBoundingBox(True).Center
+    path = rg.LineCurve(rg.Point3d(centre.X, centre.Y, base_z),
+                        rg.Point3d(centre.X, centre.Y, base_z + height))
+    try:
+        solid = face_brep.Faces[0].CreateExtrusion(path, True)
+    except Exception as ext_err:
+        print("Extrusion error: {}".format(ext_err))
+        solid = None
+    if solid is not None and not solid.IsSolid:
+        capped = solid.CapPlanarHoles(tol)
+        solid = capped if capped is not None else solid
+    return solid if solid is not None and solid.IsValid else None
 
-save_dir, doc_name, path_error = resolve_project_folder(doc, fallback_folder)
+
+zones = gh.DataTree[object]()
+probes = gh.DataTree[object]()
+names = gh.DataTree[object]()
+modes = gh.DataTree[object]()
+
+tol = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
+probe_length = float(probe) if probe else PROBE_FEET * feet_to_model()
+roof_drop = rg.Vector3d(0, 0, -probe_length)
+
+save_dir, doc_name, path_error = resolve_project_folder(doc)
 if path_error:
     print(path_error)
 else:
@@ -157,75 +251,77 @@ else:
             with open(save_path, 'r', encoding='utf-8') as fh:
                 data = json.load(fh)
 
-            heights = data.get('heights', [])
-            names = data.get('names', [])
-            levels = data.get('levels', [])
-            paths = data.get('paths', [])
-            curves_data = data.get('curves', [])
-            roof_flags = data.get('roof_flags', [])
-            conditioned_flags = data.get('conditioned_flags', [])
+            saved_heights = data.get('heights', [])
+            saved_names = data.get('names', [])
+            saved_levels = data.get('levels', [])
+            saved_paths = data.get('paths', [])
+            saved_curves = data.get('curves', [])
+            saved_roof = data.get('roof_flags', [])
+            saved_attic = data.get('conditioned_flags', [])
             # Both absent from saves made before holes / To Roof existed.
-            holes_data = data.get('holes', [])
-            to_roof_flags = data.get('to_roof_flags', [])
+            saved_holes = data.get('holes', [])
+            saved_to_roof = data.get('to_roof_flags', [])
 
-            vec_tree = gh.DataTree[object]()
-            name_tree = gh.DataTree[object]()
-            level_tree = gh.DataTree[object]()
-            curve_tree = gh.DataTree[object]()
-            roof_tree = gh.DataTree[object]()
-            cond_tree = gh.DataTree[object]()
-            region_tree = gh.DataTree[object]()
-            to_roof_tree = gh.DataTree[object]()
+            counts = {NONE: 0, ATTACHED: 0, DETACHED: 0, TO_ROOF: 0}
+            problems = []
+            lines = []
 
-            n_curve_fail = 0
-
-            for i, (height, name, level, path_str) in enumerate(
-                    zip(heights, names, levels, paths)):
+            for i, (height, zone_name, level, path_str) in enumerate(
+                    zip(saved_heights, saved_names, saved_levels, saved_paths)):
                 path = parse_path(path_str, i)
+                mode = zone_mode(bool(saved(saved_roof, i, False)),
+                                 saved(saved_attic, i, "Attached"),
+                                 bool(saved(saved_to_roof, i, False)))
 
-                vec_tree.Add(rg.Vector3d(0, 0, height), path)
-                name_tree.Add(name, path)
-                level_tree.Add(level, path)
-                roof_tree.Add(
-                    bool(roof_flags[i] if i < len(roof_flags) else False), path)
-                cond_tree.Add(attic_mode_flag(
-                    conditioned_flags[i] if i < len(conditioned_flags)
-                    else "Attached"), path)
+                # names and modes always get their item, so the four trees
+                # share every path even when the geometry below fails.
+                names.Add(zone_name, path)
+                modes.Add(mode, path)
+                counts[mode] += 1
 
-                # On failure a null goes in at the same path: the other five
-                # trees always get an item here, so skipping this one would
-                # shift the curve tree out of step and silently pair the
-                # wrong zone's name and height with a curve downstream.
-                crv = rebuild_curve(
-                    curves_data[i] if i < len(curves_data) else None, i)
-                if crv is None:
-                    n_curve_fail += 1
-                curve_tree.Add(crv, path)
+                outline = rebuild_curve(saved(saved_curves, i, None), i)
+                region = rebuild_region(outline, saved(saved_holes, i, None), i, tol)
+                if region is None:
+                    problems.append("'{}' on '{}': no usable footprint, left out".format(
+                        zone_name, level))
+                    zones.EnsurePath(path)
+                    probes.EnsurePath(path)
+                    continue
+                base_z = region.GetBoundingBox(True).Min.Z
 
-                # Same rule: a null region keeps g in step with the rest.
-                region_tree.Add(rebuild_region(
-                    crv, holes_data[i] if i < len(holes_data) else None, i),
-                    path)
-                to_roof_tree.Add(
-                    bool(to_roof_flags[i] if i < len(to_roof_flags)
-                         else False), path)
+                zone_solid = None
+                if mode != TO_ROOF:
+                    zone_solid = extrude_up(region, base_z, height, tol)
+                    if zone_solid is None:
+                        problems.append("'{}' on '{}': extrusion failed".format(zone_name, level))
+                zones.EnsurePath(path)
+                if zone_solid is not None:
+                    zones.Add(zone_solid, path)
 
-            a, b, c, d, e, f, g, h = (vec_tree, name_tree, level_tree,
-                                      curve_tree, roof_tree, cond_tree,
-                                      region_tree, to_roof_tree)
+                probe_solid = None
+                if mode in (ATTACHED, DETACHED):
+                    probe_solid = extrude_up(region, base_z + height, probe_length, tol)
+                elif mode == TO_ROOF:
+                    probe_solid = extrude_up(region, base_z, probe_length, tol)
+                probes.EnsurePath(path)
+                if probe_solid is not None:
+                    probes.Add(probe_solid, path)
+                elif mode != NONE:
+                    problems.append("'{}' on '{}': probe failed".format(zone_name, level))
 
-            print("Loaded {} zone constraints".format(len(heights)))
-            if n_curve_fail:
-                print("  {} zone(s) have no usable curve "
-                      "(null placeholders added)".format(n_curve_fail))
-            for i, (name, lev, height) in enumerate(zip(names, levels, heights)):
-                n_holes = len(holes_data[i]) if i < len(holes_data) else 0
-                to_roof = bool(to_roof_flags[i]) if i < len(to_roof_flags) else False
-                print("  '{}' on '{}': {}{}".format(
-                    name, lev,
-                    "to roof" if to_roof
-                    else "{:.2f}{}".format(height, UNITLABEL),
+                n_holes = len(saved(saved_holes, i, None) or [])
+                lines.append("  '{}' on '{}': {}{}".format(
+                    zone_name, level, describe(mode, height),
                     ", {} hole(s)".format(n_holes) if n_holes else ""))
+
+            print("Loaded {} zones: {} plain, {} attic attached, {} attic "
+                  "detached, {} to roof. Probe {:.2f}{}".format(
+                      sum(counts.values()), counts[NONE], counts[ATTACHED],
+                      counts[DETACHED], counts[TO_ROOF], probe_length, UNITLABEL))
+            for problem in problems:
+                print("  !! " + problem)
+            for line in lines:
+                print(line)
 
         except Exception as read_err:
             print("Error reading constraints: {}".format(read_err))

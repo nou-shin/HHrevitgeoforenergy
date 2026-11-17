@@ -5,31 +5,32 @@ import re
 import Rhino
 import Rhino.Geometry as rg
 
+# Exports the geometry baked by CFG_Bake, read straight from the Rhino
+# document rather than from Grasshopper wires:
+#
+#     HH_ENERGY::Massing    -> rooms      (closed Breps, one per room)
+#     HH_ENERGY::Apertures  -> apertures  (flat window geometry)
+#     HH_ENERGY::Shades     -> shades     (curved faces are OK - see the
+#                                          Shades section below)
+#
+# Each object's Rhino name is its identifier (CFG_Bake names them from the
+# zone names, or <Prefix>_<n>). Unnamed objects, e.g. drawn on the layer by
+# hand, fall back to <Prefix>_<n>. Every object on the layer is exported,
+# hidden and locked ones included, so the layer is exactly what is sent.
+#
+# Before the rooms are written, their shared faces are split to match (see
+# Intersect rooms below), on copies: the layer itself is left as it is.
+#
 # Inputs:
-# _rooms        - list of closed Brep, one per room volume
-# _apertures    - list of Brep (flat window geometry)
-# _shades       - list of Brep (roof solids; curved faces are OK -
-#                 see the Shades section below, no facetize step
-#                 required before this for shades specifically)
-# _room_ids     - list of str, optional
-# _aperture_ids - list of str, optional
-# _shade_ids    - list of str, optional
 # _silhouette   - Curve(s), optional - building footprint outline(s) for the web
 #                 map's location/north widget (plan view, model units). Accepts
 #                 one or more curves (set the input to List access for multiple
 #                 buildings); they stay linked as one group on the map.
 # _run             - bool
 # doc              - Revit document (for deriving save path)
-# fallback_folder  - (optional) folder path to use when the document
-#                     has no usable local path, e.g. a model opened
-#                     from Autodesk Construction Cloud.
 # Output:
 # out - status message
 
-try:
-    fallback_folder
-except NameError:
-    fallback_folder = None
 
 try:
     _silhouette
@@ -38,25 +39,55 @@ except NameError:
 
 TOL = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
 
+# Same layer paths as CFG_Bake.
+LAYERS = {
+    'rooms':     ("HH_ENERGY::Massing",   "Room"),
+    'apertures': ("HH_ENERGY::Apertures", "Aperture"),
+    'shades':    ("HH_ENERGY::Shades",    "Shade"),
+}
 
-def resolve_project_folder(doc, fallback_folder):
+
+def stored_folder(doc):
     """
-    Directory + base filename used for this file's companion JSON.
-    fallback_folder wins whenever it is set, even if the document
-    also has a local path - an explicit folder is a deliberate
-    choice to keep everything in one place. Falls back to the
-    document's own saved location only when fallback_folder is
-    empty. Every script that reads or writes a companion JSON uses
-    an identical copy of this function so they all resolve to the
-    same folder.
+    Save folder chosen with the HH Energy pyRevit plugin (Zone Plans or
+    Setup All), kept in the model's extensible storage on Project
+    Information, or None. The GUID and field name must match
+    lib/hh_energy_settings.py in the plugin.
     """
-    folder = (fallback_folder or "").strip().strip('"')
+    try:
+        import clr
+        clr.AddReference('RevitAPI')
+        from Autodesk.Revit.DB.ExtensibleStorage import Schema
+        from System import Guid, String
+        schema = Schema.Lookup(Guid("7be241c8-c630-4c0e-8e9a-1c8f71215fd4"))
+        if schema is None:
+            return None
+        entity = doc.ProjectInformation.GetEntity(schema)
+        if entity is None or not entity.IsValid():
+            return None
+        return entity.Get[String]("SaveFolder") or None
+    except Exception as err:
+        # Said out loud: a silent miss would send this script to a
+        # different folder than the plugin writes to.
+        print("Could not read the HH Energy save folder from the model: {}".format(err))
+        return None
+
+
+def resolve_project_folder(doc):
+    """
+    Directory + base filename used for this file's companion JSON: the
+    folder stored in the model by the HH Energy plugin (Zone Plans or Setup
+    All), else the document's own saved location. MASS_ExtrudeReader and
+    CFG_Export use an identical copy of this function (and stored_folder),
+    and the plugin resolves the folder the same way, so they all agree.
+    """
+    folder = (stored_folder(doc) or "").strip()
     if folder:
         if os.path.isdir(folder):
             base_name = os.path.splitext(doc.Title)[0]
             return folder, base_name, None
         return None, None, (
-            "fallback_folder does not exist: {}".format(folder))
+            "Save folder does not exist: {}".format(folder))
 
     doc_path = doc.PathName
     if doc_path and os.path.isdir(os.path.dirname(doc_path)):
@@ -66,9 +97,8 @@ def resolve_project_folder(doc, fallback_folder):
 
     return None, None, (
         "Document has no local path (likely a cloud model) and no "
-        "usable fallback_folder was given. Either save the Revit "
-        "file locally, or connect a valid folder path to "
-        "fallback_folder.")
+        "save folder is set. Pick one with the HH Energy plugin's Zone "
+        "Plans button, or save the Revit file locally.")
 
 
 def sanitize_id(s):
@@ -80,10 +110,32 @@ def sanitize_id(s):
     return re.sub(r'[^A-Za-z0-9_\-]', '_', s)
 
 
-def item_id(ids, i, prefix):
-    """Sanitized id for item i: the supplied id if there is one, else prefix_i."""
-    return sanitize_id(ids[i] if ids and i < len(ids)
-                       else "{}_{}".format(prefix, i))
+def read_layer(rdoc, key):
+    """[(id, Brep or None)] for every object on one HH_ENERGY layer, in
+    document order. Ids are sanitized object names, made unique: a repeated
+    name gets _2, _3, ... with a warning, since Honeybee rejects duplicate
+    identifiers. Returns None if the layer does not exist."""
+    layer_path, prefix = LAYERS[key]
+    layer_idx = rdoc.Layers.FindByFullPath(layer_path, -1)
+    if layer_idx < 0:
+        return None
+    settings = Rhino.DocObjects.ObjectEnumeratorSettings()
+    settings.LayerIndexFilter = layer_idx
+    settings.HiddenObjects = True
+    settings.LockedObjects = True
+    out = []
+    seen = {}
+    for n, obj in enumerate(rdoc.Objects.GetObjectList(settings)):
+        name = (obj.Attributes.Name or "").strip()
+        base = sanitize_id(name or "{}_{}".format(prefix, n))
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        oid = base if count == 1 else "{}_{}".format(base, count)
+        if count > 1:
+            print("WARNING: {} name '{}' used more than once, exported as "
+                  "{}".format(prefix, base, oid))
+        out.append((oid, as_brep(obj.Geometry)))
+    return out
 
 
 def is_planar_face(brep_face, tol=0.01):
@@ -146,10 +198,218 @@ def curve_to_xy(curve):
 
 
 def as_brep(obj):
-    """Surface -> Brep; anything that isn't a Brep -> None."""
-    if isinstance(obj, rg.Surface):
+    """Extrusion / Surface -> Brep; anything that isn't a Brep -> None."""
+    if isinstance(obj, rg.Extrusion):
+        obj = obj.ToBrep(True)
+    elif isinstance(obj, rg.Surface):
         obj = obj.ToBrep()
     return obj if isinstance(obj, rg.Brep) else None
+
+
+# ── Intersect rooms ───────────────────────────────────────────────
+# Split every room face where it meets a coplanar face of another room, so
+# each shared wall, floor or ceiling comes out as matching pieces on both
+# sides and Honeybee can pair them up as adjacencies.
+#
+# MASS_SolidIntersect does this before CFG_Bake, but Rhino undoes it as soon
+# as the massing is edited by hand: BooleanUnion and friends merge coplanar
+# faces by default, wiping out the splits. So the export redoes it on the
+# geometry it actually sends. It runs on in-memory copies only; the
+# HH_ENERGY::Massing layer is never changed, so the model stays easy to edit.
+#
+# Same algorithm and tolerances as MASS_SolidIntersect, with one change: a
+# pair of rooms is processed until nothing more splits (capped), not stopped
+# after the first split face, since hand-edited rooms (an L wrapping a
+# neighbour, say) can share more than one face.
+#
+# Only faces that touch within the tolerances below are split. Two rooms a
+# hair apart after a manual edit are not made adjacent; fix those in Rhino.
+
+INTERSECT_TOL = 0.001
+INTERSECT_PLANE_TOL = 0.01   # how close two faces must be to count as coplanar
+MAX_SPLITS_PER_PAIR = 20
+
+
+def _face_plane(brep_face, tol):
+    ok, plane = brep_face.TryGetPlane(tol)
+    return plane if ok else None
+
+
+def _coplanar(plane_a, plane_b, tol):
+    """Normals parallel (either direction) and planes within tol."""
+    dot = abs(plane_a.Normal.X * plane_b.Normal.X +
+              plane_a.Normal.Y * plane_b.Normal.Y +
+              plane_a.Normal.Z * plane_b.Normal.Z)
+    if dot < 0.99:
+        return False
+    return abs(plane_a.DistanceTo(plane_b.Origin)) < tol
+
+
+def _curve_area(crv):
+    amp = rg.AreaMassProperties.Compute(crv)
+    return amp.Area if amp else 0.0
+
+
+def _face_outline(brep_face, tol):
+    """Outer boundary of a face as one closed curve, or None."""
+    edges = brep_face.DuplicateFace(False).DuplicateEdgeCurves()
+    joined = rg.Curve.JoinCurves(edges, tol)
+    closed = [c for c in (joined or []) if c.IsClosed]
+    return max(closed, key=_curve_area) if closed else None
+
+
+def _face_holes(brep_face):
+    holes = []
+    for loop in brep_face.Loops:
+        if loop.LoopType == rg.BrepLoopType.Inner:
+            crv = loop.To3dCurve()
+            if crv is not None and crv.IsClosed:
+                holes.append(crv)
+    return holes
+
+
+def _project(curve, plane):
+    crv = curve.Duplicate()
+    crv.Transform(rg.Transform.PlanarProjection(plane))
+    return crv
+
+
+def _boxes_overlap(box_a, box_b, tol):
+    return (box_a.Min.X <= box_b.Max.X + tol and box_b.Min.X <= box_a.Max.X + tol and
+            box_a.Min.Y <= box_b.Max.Y + tol and box_b.Min.Y <= box_a.Max.Y + tol and
+            box_a.Min.Z <= box_b.Max.Z + tol and box_b.Min.Z <= box_a.Max.Z + tol)
+
+
+def _overlap_outside_holes(overlap_crvs, hole_crvs, plane, tol):
+    """The parts of an outline overlap not inside any hole: a face sitting in
+    another face's courtyard only overlaps its outer outline."""
+    remaining = list(overlap_crvs)
+    for hole in hole_crvs:
+        nxt = []
+        for crv in remaining:
+            diff = rg.Curve.CreateBooleanDifference(crv, hole, tol)
+            if diff:
+                nxt.extend(diff)
+                continue
+            # Empty means "nothing left" or "failed": keep the curve unless
+            # it really sits within the hole.
+            pts = [crv.PointAt(t) for t in crv.DivideByCount(16, True) or []]
+            if any(hole.Contains(p, plane, tol) == rg.PointContainment.Outside
+                   for p in pts):
+                nxt.append(crv)
+        remaining = nxt
+    return [c for c in remaining if _curve_area(c) > tol * tol]
+
+
+def _split_curves(curve_a, curve_b, tol):
+    """Overlap region plus each side's leftovers, or [] if no overlap."""
+    overlap = rg.Curve.CreateBooleanIntersection(curve_a, curve_b, tol)
+    if not overlap:
+        return []
+    out = list(overlap)
+    for diff in (rg.Curve.CreateBooleanDifference(curve_a, curve_b, tol),
+                 rg.Curve.CreateBooleanDifference(curve_b, curve_a, tol)):
+        if diff:
+            out.extend(diff)
+    return out
+
+
+def _split_face(brep, face_idx, curves, plane, tol):
+    """Pieces of one face cut by curves extruded along its normal."""
+    pieces = [brep.Faces[face_idx].DuplicateFace(False)]
+    for crv in curves:
+        proj = _project(crv, plane)
+        ext = rg.Surface.CreateExtrusion(proj, plane.Normal * 2.0) if proj else None
+        cutter = ext.ToBrep() if ext else None
+        if cutter is None:
+            continue
+        nxt = []
+        for piece in pieces:
+            res = piece.Split(cutter, tol)
+            if res and len(res) > 1:
+                nxt.extend(res)
+            else:
+                nxt.append(piece)
+        pieces = nxt
+    return pieces
+
+
+def _replace_face(brep, face_idx, new_faces, tol):
+    """brep with one face swapped for its pieces, or None if the pieces
+    don't join back into one brep (closed, if the room was closed)."""
+    faces = [f.DuplicateFace(False) for i, f in enumerate(brep.Faces) if i != face_idx]
+    joined = rg.Brep.JoinBreps(faces + list(new_faces), tol)
+    if joined and len(joined) == 1 and (joined[0].IsSolid or not brep.IsSolid):
+        return joined[0]
+    return None
+
+
+def _faces_info(brep, tol):
+    info = []
+    for fi in range(brep.Faces.Count):
+        face = brep.Faces[fi]
+        plane = _face_plane(face, tol)
+        if plane is None:
+            continue
+        outline = _face_outline(face, tol)
+        if outline is None:
+            continue
+        proj = _project(outline, plane)
+        info.append({'idx': fi, 'plane': plane, 'outline': outline,
+                     'projected': proj, 'bbox': proj.GetBoundingBox(True),
+                     'holes': _face_holes(face)})
+    return info
+
+
+def _split_once(working, cache, i, j):
+    """Split the first face of room i that overlaps a coplanar face of room
+    j without matching it. True if room i changed."""
+    for fi in cache[i]:
+        for fj in cache[j]:
+            if not _coplanar(fi['plane'], fj['plane'], INTERSECT_PLANE_TOL):
+                continue
+            proj_i = fi['projected']
+            proj_j = _project(fj['outline'], fi['plane'])
+            if not _boxes_overlap(fi['bbox'], proj_j.GetBoundingBox(True), INTERSECT_TOL):
+                continue
+            holes = [_project(h, fi['plane']) for h in fi['holes'] + fj['holes']]
+            if holes:
+                overlap = rg.Curve.CreateBooleanIntersection(proj_i, proj_j, INTERSECT_TOL)
+                if not overlap or not _overlap_outside_holes(
+                        overlap, holes, fi['plane'], INTERSECT_TOL):
+                    continue
+            curves = _split_curves(proj_i, proj_j, INTERSECT_TOL)
+            if not curves:
+                continue
+            pieces = _split_face(working[i], fi['idx'], curves, fi['plane'], INTERSECT_TOL)
+            if len(pieces) < 2:
+                continue  # already matches this neighbour
+            rebuilt = _replace_face(working[i], fi['idx'], pieces, INTERSECT_TOL)
+            if rebuilt is None:
+                continue  # never trade a closed room for a broken one
+            working[i] = rebuilt
+            cache[i] = _faces_info(rebuilt, INTERSECT_TOL)
+            return True
+    return False
+
+
+def intersect_rooms(breps):
+    """(new breps, number of faces split). breps may contain None, which is
+    passed through. Inputs are not modified."""
+    working = [b.DuplicateBrep() if b is not None else None for b in breps]
+    idx = [k for k, b in enumerate(working) if b is not None]
+    cache = dict((k, _faces_info(working[k], INTERSECT_TOL)) for k in idx)
+    boxes = dict((k, working[k].GetBoundingBox(True)) for k in idx)
+    splits = 0
+    for i in idx:
+        for j in idx:
+            if i == j or not _boxes_overlap(boxes[i], boxes[j], INTERSECT_PLANE_TOL):
+                continue
+            for _ in range(MAX_SPLITS_PER_PAIR):
+                if not _split_once(working, cache, i, j):
+                    break
+                splits += 1
+    return working, splits
 
 
 def brep_to_face_dicts(brep, base_id):
@@ -201,19 +461,34 @@ def brep_to_face_dicts(brep, base_id):
 
 out = "Set _run to True to export."
 
-if _run and _rooms:
-    save_dir, doc_name, path_error = resolve_project_folder(
-        doc, fallback_folder)
+if _run:
+    rdoc = Rhino.RhinoDoc.ActiveDoc
+    layer_items = dict((k, read_layer(rdoc, k)) for k in LAYERS)
+    save_dir, doc_name, path_error = resolve_project_folder(doc)
     if path_error:
         out = "Error: {}".format(path_error)
+    elif not layer_items['rooms']:
+        out = ("Error: nothing on {} - bake the massing with CFG_Bake "
+               "first.".format(LAYERS['rooms'][0]))
     else:
+        for k in ('apertures', 'shades'):
+            if layer_items[k] is None:
+                print("{} layer not found, exporting no {}".format(
+                    LAYERS[k][0], k))
         save_path = os.path.join(
             save_dir, "{}_geometry_export.json".format(doc_name))
 
         # ── Rooms ─────────────────────────────────────────────────
+        # Re-split shared faces on copies of the rooms (see Intersect rooms).
+        room_ids = [rid for rid, _ in layer_items['rooms']]
+        room_breps, faces_split = intersect_rooms(
+            [b for _, b in layer_items['rooms']])
+
         rooms_out = []
-        for i, brep in enumerate(_rooms):
-            room_id = item_id(_room_ids, i, "Room")
+        for room_id, brep in zip(room_ids, room_breps):
+            if brep is None:
+                print("Room {}: not a valid Brep, skipping".format(room_id))
+                continue
             face_dicts = brep_to_face_dicts(brep, room_id)
             if not face_dicts:
                 print("Room {}: no valid faces, skipping".format(room_id))
@@ -225,9 +500,7 @@ if _run and _rooms:
         # Written as flat {"identifier", "vertices"} objects,
         # not nested in a faces list like rooms.
         apertures_out = []
-        for i, obj in enumerate(_apertures or []):
-            apt_id = item_id(_aperture_ids, i, "Aperture")
-            brep = as_brep(obj)
+        for apt_id, brep in layer_items['apertures'] or []:
             if brep is None:
                 print("Aperture {}: not a valid Brep, skipping".format(apt_id))
                 continue
@@ -264,9 +537,7 @@ if _run and _rooms:
         # approximates the boundary as modeled, it doesn't force a
         # specific vertex count.
         shades_out = []
-        for i, obj in enumerate(_shades or []):
-            shd_base_id = item_id(_shade_ids, i, "Shade")
-            brep = as_brep(obj)
+        for shd_base_id, brep in layer_items['shades'] or []:
             if brep is None:
                 print("Shade {}: not a valid Brep, skipping".format(shd_base_id))
                 continue
@@ -349,12 +620,12 @@ if _run and _rooms:
 
         out = (
             "Exported to: {}\n"
-            "  Rooms:     {} ({} faces)\n"
+            "  Rooms:     {} ({} faces, {} split to match neighbours)\n"
             "  Apertures: {}\n"
             "  Shades:    {}\n"
             "  Total faces: {}{}".format(
                 save_path,
-                len(rooms_out), total_room_faces,
+                len(rooms_out), total_room_faces, faces_split,
                 len(apertures_out),
                 len(shades_out),
                 total_faces, sim_warning))

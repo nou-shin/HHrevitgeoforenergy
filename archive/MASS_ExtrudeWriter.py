@@ -60,31 +60,57 @@ DEFAULT_CUSTOM_HEIGHT = "3.0"
 # Top-constraint choice for a zone that sits entirely under roof geometry:
 # no level to extrude to first, the mass goes straight up to the roof above
 # its footprint. Saved with height 0 and a to_roof flag; MASS_ExtrudeReader
-# passes the flag on (output h) so Grasshopper can route the zone to the
-# roof-search extrusion instead of the plain level extrusion. Extruding such
+# gives such a zone mode "to_roof" and a probe from its base instead of a
+# level extrusion, so its mass is cut from the roof. Extruding such
 # a zone to a level first overshoots the roof wherever the roof is lower than
 # that level, leaving only slivers below it to attach upward.
 TO_ROOF = "To Roof"
 
 
+def stored_folder(doc):
+    """
+    Save folder chosen with the HH Energy pyRevit plugin (Zone Plans or
+    Setup All), kept in the model's extensible storage on Project
+    Information, or None. The GUID and field name must match
+    lib/hh_energy_settings.py in the plugin.
+    """
+    try:
+        import clr
+        clr.AddReference('RevitAPI')
+        from Autodesk.Revit.DB.ExtensibleStorage import Schema
+        from System import Guid, String
+        schema = Schema.Lookup(Guid("7be241c8-c630-4c0e-8e9a-1c8f71215fd4"))
+        if schema is None:
+            return None
+        entity = doc.ProjectInformation.GetEntity(schema)
+        if entity is None or not entity.IsValid():
+            return None
+        return entity.Get[String]("SaveFolder") or None
+    except Exception as err:
+        # Said out loud: a silent miss would send this script to a
+        # different folder than the plugin writes to.
+        print("Could not read the HH Energy save folder from the model: {}".format(err))
+        return None
+
+
 def resolve_project_folder(doc, fallback_folder):
     """
     Directory + base filename used for this file's companion JSON.
-    fallback_folder wins whenever it is set, even if the document
-    also has a local path - an explicit folder is a deliberate
-    choice to keep everything in one place. Falls back to the
-    document's own saved location only when fallback_folder is
-    empty. Every script that reads or writes a companion JSON uses
-    an identical copy of this function so they all resolve to the
-    same folder.
+    In order: the fallback_folder input whenever it is set (an explicit
+    folder is a deliberate choice), then the folder stored in the model
+    by the HH Energy plugin, then the document's own saved location.
+    Every script that reads or writes a companion JSON uses an
+    identical copy of this function (and stored_folder) so they all
+    resolve to the same folder, as does the plugin.
     """
-    folder = (fallback_folder or "").strip().strip('"')
+    folder = ((fallback_folder or "").strip().strip('"') or
+              (stored_folder(doc) or "").strip())
     if folder:
         if os.path.isdir(folder):
             base_name = os.path.splitext(doc.Title)[0]
             return folder, base_name, None
         return None, None, (
-            "fallback_folder does not exist: {}".format(folder))
+            "Save folder does not exist: {}".format(folder))
 
     doc_path = doc.PathName
     if doc_path and os.path.isdir(os.path.dirname(doc_path)):
@@ -94,9 +120,9 @@ def resolve_project_folder(doc, fallback_folder):
 
     return None, None, (
         "Document has no local path (likely a cloud model) and no "
-        "usable fallback_folder was given. Either save the Revit "
-        "file locally, or connect a valid folder path to "
-        "fallback_folder.")
+        "save folder is set. Pick one with the HH Energy plugin's Zone "
+        "Plans button, save the Revit file locally, or connect a "
+        "folder path to fallback_folder.")
 
 
 def expire_reader(nickname):
