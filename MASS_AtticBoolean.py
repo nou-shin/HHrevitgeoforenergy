@@ -36,12 +36,21 @@ APPROACH
        Zone-derived breps are never dropped, only attic-derived ones.
     4. Clustering by RTree bounding-box overlap. No surface intersection is
        computed, so clusters are a superset of true adjacency.
-    5. Per cluster: one whole-cluster CreateBooleanUnion. If that validates, done.
-       On failure, greedy piece-by-piece merge, one attempt per piece, no retries.
-    6. CONSOLIDATION: if a branch still holds more than one solid, one final union
-       attempt across all of them. If that fails, the solid with the greatest
-       bounding-box overlap against the ZONE input wins and the rest go to D.
-       A always carries exactly one item per path. Skipped when single is False.
+    5. With zone geometry on the path, the attic pieces are first merged among
+       themselves, then with the zone: the order that works by hand when the
+       pieces share faces with each other and with the zone top.
+    6. Per cluster: one whole-cluster CreateBooleanUnion. If that validates, done.
+       On failure, pairwise merging that keeps going while anything merges: a
+       pair that failed is tried again once either side has grown. Every union
+       is tried at the document tolerance, then 10x and 0.1x of it, first on the
+       cleaned-up breps and then on the untouched inputs (the cleanup itself can
+       be what breaks a union), and only a result that passes validate() is
+       taken. Why the last attempt failed goes to the log.
+    7. CONSOLIDATION: if a branch still holds more than one solid, the same
+       pairwise merge across all of them. If solids still remain, the one with
+       the greatest bounding-box overlap against the ZONE input wins and the
+       rest go to D. A always carries exactly one item per path. Skipped when
+       single is False.
 
 WHY THE ZONE INPUT MATTERS
     Clustering is by bounding-box overlap, so an attic piece whose box touches
@@ -86,6 +95,7 @@ MIN_THICK_FACTOR = 2.0     # drop a piece whose 2V/A is under this * doc toleran
 BBOX_PAD_FACTOR = 2.0      # bbox padding for clustering, * doc tolerance
 PREMERGE_COPLANAR = True   # merge coplanar faces once before unioning
 VOLUME_SLACK = 0.01        # tolerated fractional error in union volume validation
+UNION_TOL_STEPS = (1.0, 10.0, 0.1)   # tolerance multipliers tried for each union
 
 
 # --------------------------------------------------------------------------
@@ -180,8 +190,27 @@ def union_boxes(boxes):
     return out
 
 
+# id(prepared brep) -> (prepared brep, the untouched input it came from). The
+# brep is kept so its id can't be reused by another object.
+RAW = {}
+
+
+def outward(b):
+    """b, or a flipped copy if it is a solid with its normals pointing in:
+    an inside-out solid makes unions fail or come out wrong."""
+    try:
+        if b.IsSolid and b.SolidOrientation == rg.BrepSolidOrientation.Inward:
+            d = b.DuplicateBrep()
+            d.Flip()
+            return d
+    except Exception:
+        pass
+    return b
+
+
 def prepare(b, tol):
-    """One cleanup pass. Duplicated because MergeCoplanarFaces mutates in place."""
+    """One cleanup pass. Duplicated because MergeCoplanarFaces mutates in place.
+    The untouched input is kept in RAW for unions the cleanup breaks."""
     if b is None:
         return None
     try:
@@ -190,6 +219,8 @@ def prepare(b, tol):
         return None
     if d is None:
         return None
+    raw = outward(b)
+    d = outward(d)
     if not d.IsValid:
         try:
             d.Repair(tol)
@@ -207,6 +238,7 @@ def prepare(b, tol):
             d.MergeCoplanarFaces(tol)
         except Exception:
             pass
+    RAW[id(d)] = (d, raw)
     return d
 
 
@@ -279,99 +311,108 @@ def run_union(breps, tol):
     return out if len(out) > 0 else None
 
 
-def validate(result, in_breps, in_vols, in_boxes, tol):
+def why_invalid(result, in_breps, in_vols, in_boxes, tol):
     """
-    Reject a union that lost geometry. Two independent checks:
+    Why a union lost geometry, or None if it didn't. Two independent checks:
       volume must sit between the largest input and the sum of inputs
       every input bounding box must be covered by some result bounding box
     The second is what catches a union that returns successfully having quietly
     skipped a piece, since a dropped piece leaves its box uncovered.
     """
     if not result:
-        return False
-    if len(result) > len(in_breps):
-        return False
+        return "union failed"
+    if len(result) > 1:
+        return "union gave %d separate solids (touching, not overlapping?)" % len(result)
 
     want_solid = all(b.IsSolid for b in in_breps)
     if want_solid and not all(r.IsSolid for r in result):
-        return False
+        return "union came out open"
 
     v_res = sum(fast_volume(r) for r in result)
     v_max = max(in_vols) if in_vols else 0.0
     v_sum = sum(in_vols)
     if v_res < v_max * (1.0 - VOLUME_SLACK):
-        return False
+        return "union lost volume (%.1f, largest input %.1f)" % (v_res, v_max)
     if v_res > v_sum * (1.0 + VOLUME_SLACK):
-        return False
+        return "union gained volume (%.1f, inputs %.1f)" % (v_res, v_sum)
 
     res_boxes = [r.GetBoundingBox(True) for r in result]
     pad = tol * 10.0
     for bb in in_boxes:
         if not any(box_contains(rb, bb, pad) for rb in res_boxes):
-            return False
-    return True
+            return "union dropped a piece"
+    return None
+
+
+def validate(result, in_breps, in_vols, in_boxes, tol):
+    return why_invalid(result, in_breps, in_vols, in_boxes, tol) is None
+
+
+def try_union(breps, tol):
+    """(one validated solid from unioning breps, None) or (None, why the
+    last attempt failed). Each tolerance step on the cleaned-up breps, then
+    on the untouched inputs where they differ."""
+    variants = [list(breps)]
+    raw = [RAW[id(b)][1] if RAW.get(id(b), (None,))[0] is b else b for b in breps]
+    if any(r is not b for r, b in zip(raw, breps)):
+        variants.append(raw)
+    reason = "union failed"
+    for variant in variants:
+        vols = [fast_volume(b) for b in variant]
+        boxes = [b.GetBoundingBox(True) for b in variant]
+        for step in UNION_TOL_STEPS:
+            res = run_union(variant, tol * step)
+            reason = why_invalid(res, variant, vols, boxes, tol)
+            if reason is None:
+                return res[0], None
+    return None, reason
+
+
+def merge_all(breps, tol):
+    """Union breps as far as they go. The whole set first; then pairs with
+    touching boxes, largest first, starting over after every success so a
+    pair that failed gets another try once either side has grown. A pair is
+    never tried twice in the same state. Returns (the solids left, why the
+    last pair that failed did)."""
+    solids = [b for b in breps if b is not None]
+    if len(solids) < 2:
+        return solids, None
+    whole, reason = try_union(solids, tol)
+    if whole is not None:
+        return [whole], None
+    pad = tol * BBOX_PAD_FACTOR
+    failed = set()
+    merged = True
+    while merged and len(solids) > 1:
+        merged = False
+        solids.sort(key=fast_volume, reverse=True)
+        boxes = [b.GetBoundingBox(True) for b in solids]
+        for i in range(len(solids)):
+            for j in range(i + 1, len(solids)):
+                key = (id(solids[i]), id(solids[j]))
+                if key in failed or not boxes_overlap(boxes[i], boxes[j], pad):
+                    continue
+                res, why = try_union([solids[i], solids[j]], tol)
+                if res is None:
+                    failed.add(key)
+                    reason = why
+                    continue
+                solids = [b for k, b in enumerate(solids) if k not in (i, j)] + [res]
+                merged = True
+                break
+            if merged:
+                break
+    return solids, (reason if len(solids) > 1 else None)
 
 
 def merge_cluster(breps, vols, boxes, tol, log):
-    """
-    Fast path: one union across the whole cluster.
-    Slow path: greedy accumulation, one attempt per piece, no retries.
-    """
+    """Merge one cluster as far as it goes (see merge_all)."""
     if len(breps) == 1:
         return list(breps)
-
-    res = run_union(breps, tol)
-    if res is not None and validate(res, breps, vols, boxes, tol):
-        return res
-
-    log.append("cluster of %d failed whole-set union, falling back to sequential"
-               % len(breps))
-
-    order = sorted(range(len(breps)), key=lambda i: vols[i], reverse=True)
-    remaining = list(order)
-    out = []
-    stranded = 0
-
-    while remaining:
-        seed = remaining.pop(0)
-        acc = breps[seed]
-        acc_vol = vols[seed]
-        acc_box = boxes[seed]
-
-        merged_something = True
-        while merged_something and remaining:
-            merged_something = False
-            for pos, idx in enumerate(remaining):
-                if not boxes_overlap(acc_box, boxes[idx], tol * BBOX_PAD_FACTOR):
-                    continue
-
-                pair = [acc, breps[idx]]
-                pair_vols = [acc_vol, vols[idx]]
-                pair_boxes = [acc_box, boxes[idx]]
-
-                res = run_union(pair, tol)
-                ok = (res is not None and len(res) == 1 and
-                      validate(res, pair, pair_vols, pair_boxes, tol))
-
-                if ok:
-                    acc = res[0]
-                    acc_vol = fast_volume(acc)
-                    acc_box = acc.GetBoundingBox(True)
-                    remaining.pop(pos)
-                    merged_something = True
-                    break
-                else:
-                    # No second attempt. Set it aside and move on.
-                    out.append(breps[idx])
-                    remaining.pop(pos)
-                    stranded += 1
-                    merged_something = True
-                    break
-
-        out.append(acc)
-
-    if stranded:
-        log.append("%d piece(s) could not be unioned, emitted unmerged" % stranded)
+    out, reason = merge_all(breps, tol)
+    if len(out) > 1:
+        log.append("cluster of %d merged down to %d solid(s): %s" % (
+            len(breps), len(out), reason))
     return out
 
 
@@ -389,12 +430,16 @@ def consolidate(solids, zone_box, tol, log):
     vols = [fast_volume(s) for s in solids]
     boxes = [s.GetBoundingBox(True) for s in solids]
 
-    # One last attempt across everything the branch still holds.
-    res = run_union(solids, tol)
-    if res is not None and len(res) == 1 and \
-            validate(res, solids, vols, boxes, tol):
+    # One last pairwise merge across everything the branch still holds.
+    merged, reason = merge_all(solids, tol)
+    if len(merged) == 1:
         log.append("consolidated %d solids into 1" % len(solids))
-        return res[0], []
+        return merged[0], []
+    if len(merged) < len(solids):
+        log.append("consolidated %d solids into %d" % (len(solids), len(merged)))
+    solids = merged
+    vols = [fast_volume(s) for s in solids]
+    boxes = [s.GetBoundingBox(True) for s in solids]
 
     # Fall back to the zone anchor: the solid overlapping the zone input most.
     if zone_box is not None and zone_box.IsValid:
@@ -471,6 +516,18 @@ def process_branch(zone_items, attic_items, tol, single):
 
     breps = [clean[i] for i in keep]
     vols = [vols[i] for i in keep]
+
+    # Attic pieces first, among themselves, then with the zone.
+    zones = [clean[i] for i in keep if is_zone[i]]
+    pieces = [clean[i] for i in keep if not is_zone[i]]
+    if zones and len(pieces) > 1:
+        merged, reason = merge_all(pieces, tol)
+        if len(merged) > 1:
+            log.append("attic pieces left as %d solids: %s" % (len(merged), reason))
+        if len(merged) < len(pieces):
+            log.append("merged %d attic piece(s) into %d first" % (len(pieces), len(merged)))
+        breps = zones + merged
+        vols = [fast_volume(b) for b in breps]
 
     if len(breps) == 1:
         return breps, discards, log + ["single solid after filtering"]

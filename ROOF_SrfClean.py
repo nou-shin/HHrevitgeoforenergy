@@ -5,7 +5,11 @@ import Rhino.Geometry as rg
 from System.Collections.Generic import List
 
 # Inputs:
-#   breps           - list of roof Brep solids (planar or curved)
+#   breps           - roof Brep solids (planar or curved). Tree access: an
+#                     Element Geometry tree (or SHADE_SrfClean.roofs) is
+#                     flattened and cleaned in one go, so the face budget and
+#                     the twin filter see every roof at once. With List
+#                     access on a tree Grasshopper would run once per branch.
 #   min_z_component - min Z of a face normal to keep (0.1 keeps mostly-upward
 #                     faces; 0.5 keeps only faces > 60deg from horizontal)
 # Optional inputs (add as GH params to toggle; sensible defaults otherwise):
@@ -692,6 +696,46 @@ def facet_double(face, n_target, min_z, tol):
     return out
 
 
+def as_brep(item):
+    """A Brep from whatever Element Geometry hands over (Brep, Extrusion,
+    goo wrapper), else None: meshes and curves can't be cleaned."""
+    item = getattr(item, "Value", item) if not isinstance(item, rg.GeometryBase) else item
+    if isinstance(item, rg.Brep):
+        return item
+    if isinstance(item, rg.Extrusion):
+        return item.ToBrep()
+    return None
+
+
+def branches(data):
+    """The input as a list of branches (lists of Breps): one per tree branch
+    for Tree access, one per item for a plain list. Anything that isn't a
+    Brep is counted in SKIPPED."""
+    if data is None:
+        return []
+    if hasattr(data, "Paths") and hasattr(data, "Branch"):
+        groups = [list(data.Branch(path)) for path in data.Paths]
+    elif isinstance(data, (list, tuple)) or hasattr(data, "__iter__") and not hasattr(data, "Faces"):
+        groups = [x if isinstance(x, (list, tuple)) else [x] for x in data]
+    else:
+        groups = [[data]]
+    out = []
+    for group in groups:
+        found = []
+        for item in group:
+            brep = as_brep(item)
+            if brep is None:
+                if item is not None:
+                    SKIPPED[0] += 1
+            else:
+                found.append(brep)
+        out.append(found)
+    return out
+
+
+SKIPPED = [0]
+
+
 # ── Extract upward faces ────────────────────────────────────────────────────
 
 planar_faces = []
@@ -702,9 +746,7 @@ n_planar_src = 0
 n_ruled_src = 0
 n_double_src = 0
 
-for brep in breps:
-    if brep is None:
-        continue
+for brep in [b for group in branches(breps) for b in group]:
     for fi in range(brep.Faces.Count):
         bf = brep.Faces[fi]
 
@@ -799,6 +841,8 @@ result_faces = planar_faces + facet_faces
 
 print("Source faces: {} planar, {} singly-curved, {} doubly-curved".format(
     n_planar_src, n_ruled_src, n_double_src))
+if SKIPPED[0]:
+    print("Skipped {} item(s) that aren't Breps (meshes, curves)".format(SKIPPED[0]))
 print("Normals: {}".format(
     "orientation-corrected" if ORIENTED else "raw NormalAt (dedupe-friendly)"))
 print("Upward planar faces: {} kept, {} skipped".format(kept, skipped))

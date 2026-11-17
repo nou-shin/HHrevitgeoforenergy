@@ -45,7 +45,7 @@ from System import Guid
 KINDS = {
     'massing':   ("HH_ENERGY::Massing",   Drawing.Color.FromArgb(246, 236, 215), "Room"),
     'apertures': ("HH_ENERGY::Apertures", Drawing.Color.FromArgb(0, 255, 255),   "Aperture"),
-    'shades':    ("HH_ENERGY::Shades",    Drawing.Color.FromArgb(128, 128, 128), "Shade"),
+    'shades':    ("HH_ENERGY::Shades",    Drawing.Color.FromArgb(240, 130, 30),  "Shade"),
 }
 
 
